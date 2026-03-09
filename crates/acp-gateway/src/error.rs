@@ -49,7 +49,9 @@ impl GatewayError {
     pub(crate) fn message(&self) -> String {
         match self {
             GatewayError::InvalidParams(message) => message.clone(),
-            GatewayError::SessionNotFound(session_id) => format!("session {session_id} was not found"),
+            GatewayError::SessionNotFound(session_id) => {
+                format!("session {session_id} was not found")
+            }
             GatewayError::SessionClosed(session_id) => format!("session {session_id} is closed"),
             GatewayError::LeaseConflict { session_id, .. } => {
                 format!("writer lease for session {session_id} is held by another client")

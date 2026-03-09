@@ -1,13 +1,14 @@
-use std::{fs, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use acp_gateway::{spawn_gateway, GatewayConfig, GatewayHandle};
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
-
-const DRAFT_REVISION: &str = "openclaw-ndjson-http-v1";
-const TRANSPORT: &str = "ndjson-http-response-stream";
 
 struct TestServer {
     base_url: String,
@@ -15,6 +16,35 @@ struct TestServer {
     handle: Option<GatewayHandle>,
     _tempdir: TempDir,
     db_path: PathBuf,
+    log_path: PathBuf,
+}
+
+#[tokio::test]
+async fn streamable_http_uses_json_sse_and_accepted_notifications() {
+    let mut server = start_server("transport").await;
+
+    let initialize = post_request(&server, &initialize_request(0, "client-a"))
+        .await
+        .unwrap();
+    assert_eq!(initialize.status(), 200);
+    assert_content_type(&initialize, "application/json");
+
+    let session_id = create_session(&server, "client-a", "transport-session").await;
+    let prompt = post_request(
+        &server,
+        &prompt_request(2, &session_id, "client-a", "transport-1", "hello transport"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prompt.status(), 200);
+    assert_content_type(&prompt, "text/event-stream");
+
+    let cancel = post_request(&server, &cancel_notification(&session_id, "client-a"))
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), 202);
+
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -23,15 +53,15 @@ async fn single_writer_conflict() {
     assert_initialize(&server, "client-a").await;
 
     let session_id = create_session(&server, "client-a", "single-writer-session").await;
-    let conflict = post_lines(
+    let conflict = post_messages(
         &server,
-        &[prompt_request(
+        &prompt_request(
             2,
             &session_id,
             "client-b",
             "writer-b",
             "hello from another writer",
-        )],
+        ),
     )
     .await;
 
@@ -47,29 +77,17 @@ async fn replay_includes_terminal_response() {
     assert_initialize(&server, "client-a").await;
 
     let session_id = create_session(&server, "client-a", "replay-session").await;
-    let first = post_lines(
+    let first = post_messages(
         &server,
-        &[prompt_request(
-            2,
-            &session_id,
-            "client-a",
-            "replay-1",
-            "hello replay",
-        )],
+        &prompt_request(2, &session_id, "client-a", "replay-1", "hello replay"),
     )
     .await;
     assert_eq!(notification_count(&first), 2);
     assert_eq!(terminal_stop_reason(&first), "end_turn");
 
-    let replay = post_lines(
+    let replay = post_messages(
         &server,
-        &[prompt_request(
-            99,
-            &session_id,
-            "client-a",
-            "replay-1",
-            "hello replay",
-        )],
+        &prompt_request(99, &session_id, "client-a", "replay-1", "hello replay"),
     )
     .await;
 
@@ -89,46 +107,31 @@ async fn cancel_vs_complete_race_replays_the_winner() {
     let session_id = create_session(&server, "client-a", "cancel-race-session").await;
     let prompt_server = server.base_url.clone();
     let prompt_client = server.client.clone();
-    let prompt_body = encode_lines(&[prompt_request(
-        2,
-        &session_id,
-        "client-a",
-        "race-1",
-        "race [delay_ms=120]",
-    )]);
+    let prompt_body = prompt_request(2, &session_id, "client-a", "race-1", "race [delay_ms=120]");
 
     let prompt_task: JoinHandle<Vec<Value>> = tokio::spawn(async move {
         let response = prompt_client
             .post(format!("{prompt_server}/acp"))
-            .header("content-type", "application/x-ndjson")
-            .body(prompt_body)
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&prompt_body).unwrap())
             .send()
             .await
             .unwrap();
-        decode_lines(&response.text().await.unwrap())
+        decode_response(response).await
     });
 
     tokio::time::sleep(Duration::from_millis(90)).await;
-    let cancel = post_lines(
-        &server,
-        &[cancel_request(3, &session_id, "client-a")],
-    )
-    .await;
+    let cancel = post_messages(&server, &cancel_request(3, &session_id, "client-a")).await;
     assert_eq!(cancel[0]["result"], Value::Null);
 
     let first = prompt_task.await.unwrap();
     let winner = terminal_stop_reason(&first);
     assert!(winner == "cancelled" || winner == "end_turn");
 
-    let replay = post_lines(
+    let replay = post_messages(
         &server,
-        &[prompt_request(
-            4,
-            &session_id,
-            "client-a",
-            "race-1",
-            "race [delay_ms=120]",
-        )],
+        &prompt_request(4, &session_id, "client-a", "race-1", "race [delay_ms=120]"),
     )
     .await;
     assert_eq!(terminal_stop_reason(&replay), winner);
@@ -137,32 +140,108 @@ async fn cancel_vs_complete_race_replays_the_winner() {
 }
 
 #[tokio::test]
-async fn restart_recovery_reloads_history_and_prompt_replay() {
-    let tempdir = new_tempdir();
-    let db_path = tempdir.path().join("gateway.sqlite3");
+async fn persistent_supervised_session_reuses_child_and_forwards_controls() {
+    let mut server = start_server("persistent-session").await;
+    assert_initialize(&server, "client-a").await;
 
-    let mut server1 = start_server_with_db(tempdir, db_path.clone()).await;
+    let session_id = create_session(&server, "client-a", "persistent-session").await;
+    let mode = post_messages(
+        &server,
+        &set_mode_request(2, &session_id, "client-a", "steer"),
+    )
+    .await;
+    assert_eq!(mode[0]["result"]["modes"]["currentModeId"], "steer");
+
+    let config = post_messages(
+        &server,
+        &set_config_request(3, &session_id, "client-a", "verbosity", "verbose"),
+    )
+    .await;
+    assert_eq!(
+        config[0]["result"]["configOptions"][0]["currentValue"],
+        Value::String("verbose".to_string())
+    );
+
+    let first = post_messages(
+        &server,
+        &prompt_request(4, &session_id, "client-a", "persist-1", "hello once"),
+    )
+    .await;
+    let second = post_messages(
+        &server,
+        &prompt_request(5, &session_id, "client-a", "persist-2", "hello twice"),
+    )
+    .await;
+
+    let first_text = notifications(&first)
+        .iter()
+        .find_map(|line| line["params"]["update"]["content"]["text"].as_str())
+        .unwrap()
+        .to_string();
+    let second_text = notifications(&second)
+        .iter()
+        .find_map(|line| line["params"]["update"]["content"]["text"].as_str())
+        .unwrap()
+        .to_string();
+
+    assert!(first_text.contains("mock[steer|verbose]: hello once"));
+    assert!(second_text.contains("mock[steer|verbose]: hello twice"));
+
+    let logs = read_log_entries(&server.log_path);
+    assert_eq!(count_method(&logs, "process_started"), 1);
+    assert_eq!(count_method(&logs, "session/new"), 1);
+    assert_eq!(count_method(&logs, "session/load"), 0);
+    assert_eq!(count_method(&logs, "session/set_mode"), 1);
+    assert_eq!(count_method(&logs, "session/set_config_option"), 1);
+    assert_eq!(count_method(&logs, "session/prompt"), 2);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn restart_recovery_reloads_history_and_prompt_replay() {
+    let shared_root = new_tempdir();
+    let db_path = shared_root.path().join("gateway.sqlite3");
+    let state_dir = shared_root.path().join("mock-state");
+    let log_path = shared_root.path().join("mock.log");
+
+    let mut server1 = start_server_with_paths(
+        new_tempdir_in(shared_root.path()),
+        db_path.clone(),
+        state_dir.clone(),
+        log_path.clone(),
+    )
+    .await;
     assert_initialize(&server1, "client-a").await;
     let session_id = create_session(&server1, "client-a", "restart-session").await;
-    let first = post_lines(
+    let _ = post_messages(
         &server1,
-        &[prompt_request(
-            2,
-            &session_id,
-            "client-a",
-            "restart-1",
-            "hello restart",
-        )],
+        &set_mode_request(2, &session_id, "client-a", "steer"),
+    )
+    .await;
+    let _ = post_messages(
+        &server1,
+        &set_config_request(3, &session_id, "client-a", "verbosity", "verbose"),
+    )
+    .await;
+    let first = post_messages(
+        &server1,
+        &prompt_request(4, &session_id, "client-a", "restart-1", "hello restart"),
     )
     .await;
     assert_eq!(terminal_stop_reason(&first), "end_turn");
     server1.shutdown().await;
 
-    let tempdir = new_tempdir_in(db_path.parent().unwrap());
-    let mut server2 = start_server_with_db(tempdir, db_path.clone()).await;
+    let mut server2 = start_server_with_paths(
+        new_tempdir_in(shared_root.path()),
+        db_path.clone(),
+        state_dir.clone(),
+        log_path.clone(),
+    )
+    .await;
     assert_initialize(&server2, "client-a").await;
 
-    let load = post_lines(&server2, &[load_request(3, &session_id, "client-a")]).await;
+    let load = post_messages(&server2, &load_request(5, &session_id, "client-a")).await;
     assert!(load.iter().any(|line| {
         line.get("method").and_then(Value::as_str) == Some("session/update")
             && line["params"]["update"]["sessionUpdate"] == "user_message_chunk"
@@ -172,19 +251,30 @@ async fn restart_recovery_reloads_history_and_prompt_replay() {
             && line["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
     }));
 
-    let replay = post_lines(
+    let replay = post_messages(
         &server2,
-        &[prompt_request(
-            4,
-            &session_id,
-            "client-a",
-            "restart-1",
-            "hello restart",
-        )],
+        &prompt_request(6, &session_id, "client-a", "restart-1", "hello restart"),
     )
     .await;
     assert_eq!(terminal_stop_reason(&replay), "end_turn");
     assert_eq!(notifications(&first), notifications(&replay));
+
+    let resumed = post_messages(
+        &server2,
+        &prompt_request(7, &session_id, "client-a", "restart-2", "after restart"),
+    )
+    .await;
+    let resumed_text = notifications(&resumed)
+        .iter()
+        .find_map(|line| line["params"]["update"]["content"]["text"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(resumed_text.contains("mock[steer|verbose]: after restart"));
+
+    let logs = read_log_entries(&server2.log_path);
+    assert_eq!(count_method(&logs, "process_started"), 2);
+    assert_eq!(count_method(&logs, "session/new"), 1);
+    assert_eq!(count_method(&logs, "session/load"), 1);
 
     server2.shutdown().await;
 }
@@ -192,17 +282,29 @@ async fn restart_recovery_reloads_history_and_prompt_replay() {
 async fn start_server(_name: &str) -> TestServer {
     let tempdir = new_tempdir();
     let db_path = tempdir.path().join("gateway.sqlite3");
-    start_server_with_db(tempdir, db_path).await
+    let state_dir = tempdir.path().join("mock-state");
+    let log_path = tempdir.path().join("mock.log");
+    start_server_with_paths(tempdir, db_path, state_dir, log_path).await
 }
 
-async fn start_server_with_db(tempdir: TempDir, db_path: PathBuf) -> TestServer {
+async fn start_server_with_paths(
+    tempdir: TempDir,
+    db_path: PathBuf,
+    state_dir: PathBuf,
+    log_path: PathBuf,
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let handle = spawn_gateway(
         listener,
         GatewayConfig {
             database_path: db_path.clone(),
             agent_command: mock_agent_path(),
-            agent_args: Vec::new(),
+            agent_args: vec![
+                "--state-dir".to_string(),
+                state_dir.to_string_lossy().into_owned(),
+                "--log-path".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ],
         },
     )
     .await
@@ -213,36 +315,80 @@ async fn start_server_with_db(tempdir: TempDir, db_path: PathBuf) -> TestServer 
         handle: Some(handle),
         _tempdir: tempdir,
         db_path,
+        log_path,
     }
 }
 
 async fn assert_initialize(server: &TestServer, client_id: &str) {
-    let lines = post_lines(server, &[initialize_request(0, client_id)]).await;
+    let response = post_request(server, &initialize_request(0, client_id))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_content_type(&response, "application/json");
+    let lines = decode_response(response).await;
     assert_eq!(
-        lines[0]["result"]["_meta"]["openclawDraftRevision"],
-        Value::String(DRAFT_REVISION.to_string())
+        lines[0]["result"]["agentCapabilities"]["loadSession"],
+        Value::Bool(true)
     );
 }
 
 async fn create_session(server: &TestServer, client_id: &str, session_key: &str) -> String {
-    let lines = post_lines(server, &[session_new_request(1, client_id, session_key)]).await;
+    let lines = post_messages(server, &session_new_request(1, client_id, session_key)).await;
     lines[0]["result"]["sessionId"]
         .as_str()
         .unwrap()
         .to_string()
 }
 
-async fn post_lines(server: &TestServer, lines: &[Value]) -> Vec<Value> {
-    let response = server
+async fn post_request(server: &TestServer, body: &Value) -> reqwest::Result<Response> {
+    server
         .client
         .post(format!("{}/acp", server.base_url))
-        .header("content-type", "application/x-ndjson")
-        .body(encode_lines(lines))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(body).unwrap())
         .send()
         .await
-        .unwrap();
+}
+
+async fn post_messages(server: &TestServer, body: &Value) -> Vec<Value> {
+    let response = post_request(server, body).await.unwrap();
     assert!(response.status().is_success());
-    decode_lines(&response.text().await.unwrap())
+    decode_response(response).await
+}
+
+async fn decode_response(response: Response) -> Vec<Value> {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = response.text().await.unwrap();
+    if content_type.contains("text/event-stream") {
+        return decode_sse_messages(&body);
+    }
+    if body.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![serde_json::from_str(&body).unwrap()]
+}
+
+fn decode_sse_messages(body: &str) -> Vec<Value> {
+    body.replace("\r\n", "\n")
+        .split("\n\n")
+        .filter_map(|event| {
+            let data = event
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if data.trim().is_empty() {
+                return None;
+            }
+            Some(serde_json::from_str(&data).unwrap())
+        })
+        .collect()
 }
 
 fn initialize_request(id: i64, client_id: &str) -> Value {
@@ -255,9 +401,7 @@ fn initialize_request(id: i64, client_id: &str) -> Value {
             "clientInfo": {"name": "openclaw-test", "version": "0.1.0"},
             "clientCapabilities": {},
             "_meta": {
-                "openclawClientId": client_id,
-                "openclawDraftRevision": DRAFT_REVISION,
-                "openclawTransport": TRANSPORT
+                "openclawClientId": client_id
             }
         }
     })
@@ -269,12 +413,10 @@ fn session_new_request(id: i64, client_id: &str, session_key: &str) -> Value {
         "id": id,
         "method": "session/new",
         "params": {
-            "cwd": "/tmp/openclaw",
+            "cwd": "/home/test/openclaw",
             "mcpServers": [],
             "_meta": {
                 "openclawClientId": client_id,
-                "openclawDraftRevision": DRAFT_REVISION,
-                "openclawTransport": TRANSPORT,
                 "openclawSessionId": session_key,
                 "openclawSessionKey": session_key
             }
@@ -289,16 +431,22 @@ fn load_request(id: i64, session_id: &str, client_id: &str) -> Value {
         "method": "session/load",
         "params": {
             "sessionId": session_id,
+            "cwd": "/home/test/openclaw",
+            "mcpServers": [],
             "_meta": {
-                "openclawClientId": client_id,
-                "openclawDraftRevision": DRAFT_REVISION,
-                "openclawTransport": TRANSPORT
+                "openclawClientId": client_id
             }
         }
     })
 }
 
-fn prompt_request(id: i64, session_id: &str, client_id: &str, request_id: &str, text: &str) -> Value {
+fn prompt_request(
+    id: i64,
+    session_id: &str,
+    client_id: &str,
+    request_id: &str,
+    text: &str,
+) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -310,9 +458,44 @@ fn prompt_request(id: i64, session_id: &str, client_id: &str, request_id: &str, 
             ],
             "_meta": {
                 "openclawClientId": client_id,
-                "openclawRequestId": request_id,
-                "openclawDraftRevision": DRAFT_REVISION,
-                "openclawTransport": TRANSPORT
+                "openclawRequestId": request_id
+            }
+        }
+    })
+}
+
+fn set_mode_request(id: i64, session_id: &str, client_id: &str, mode_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_mode",
+        "params": {
+            "sessionId": session_id,
+            "modeId": mode_id,
+            "_meta": {
+                "openclawClientId": client_id
+            }
+        }
+    })
+}
+
+fn set_config_request(
+    id: i64,
+    session_id: &str,
+    client_id: &str,
+    config_id: &str,
+    value: &str,
+) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/set_config_option",
+        "params": {
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+            "_meta": {
+                "openclawClientId": client_id
             }
         }
     })
@@ -326,9 +509,20 @@ fn cancel_request(id: i64, session_id: &str, client_id: &str) -> Value {
         "params": {
             "sessionId": session_id,
             "_meta": {
-                "openclawClientId": client_id,
-                "openclawDraftRevision": DRAFT_REVISION,
-                "openclawTransport": TRANSPORT
+                "openclawClientId": client_id
+            }
+        }
+    })
+}
+
+fn cancel_notification(session_id: &str, client_id: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": {
+            "sessionId": session_id,
+            "_meta": {
+                "openclawClientId": client_id
             }
         }
     })
@@ -339,45 +533,81 @@ fn notification_count(lines: &[Value]) -> usize {
 }
 
 fn notifications(lines: &[Value]) -> Vec<Value> {
-    lines.iter()
+    lines
+        .iter()
         .filter(|line| line.get("method").is_some())
         .cloned()
         .collect()
 }
 
 fn terminal_stop_reason(lines: &[Value]) -> String {
-    lines.iter()
-        .find(|line| line.get("result").and_then(|result| result.get("stopReason")).is_some())
+    lines
+        .iter()
+        .find(|line| {
+            line.get("result")
+                .and_then(|result| result.get("stopReason"))
+                .is_some()
+        })
         .and_then(|line| line["result"]["stopReason"].as_str())
         .unwrap()
         .to_string()
 }
 
 fn terminal_id(lines: &[Value]) -> Value {
-    lines.iter()
-        .find(|line| line.get("result").and_then(|result| result.get("stopReason")).is_some())
+    lines
+        .iter()
+        .find(|line| {
+            line.get("result")
+                .and_then(|result| result.get("stopReason"))
+                .is_some()
+        })
         .and_then(|line| line.get("id"))
         .cloned()
         .unwrap()
 }
 
-fn encode_lines(lines: &[Value]) -> String {
-    lines.iter()
-        .map(|line| serde_json::to_string(line).unwrap())
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
+fn mock_agent_path() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_mock-acp-agent")).to_path_buf()
 }
 
-fn decode_lines(text: &str) -> Vec<Value> {
-    text.lines()
+fn assert_content_type(response: &Response, expected: &str) {
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains(expected),
+        "expected {expected} in {content_type}"
+    );
+}
+
+fn read_log_entries(path: &Path) -> Vec<Value> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
-fn mock_agent_path() -> PathBuf {
-    Path::new(env!("CARGO_BIN_EXE_mock-acp-agent")).to_path_buf()
+fn count_method(entries: &[Value], method: &str) -> usize {
+    if method == "process_started" {
+        return entries
+            .iter()
+            .filter(|entry| entry.get("event").and_then(Value::as_str) == Some("process_started"))
+            .count();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.get("event").and_then(Value::as_str) == Some("method")
+                && entry.get("method").and_then(Value::as_str) == Some(method)
+        })
+        .count()
 }
 
 impl TestServer {

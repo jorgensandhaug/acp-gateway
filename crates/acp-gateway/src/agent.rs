@@ -9,8 +9,8 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{Child, ChildStdout, Command},
-    sync::{broadcast, mpsc},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{broadcast, mpsc, Mutex as AsyncMutex},
 };
 use tracing::{debug, warn};
 
@@ -38,9 +38,23 @@ pub(crate) struct LiveTurn {
     cancel_tx: mpsc::UnboundedSender<()>,
 }
 
+struct LiveSession {
+    agent_session_id: String,
+    stdin: AsyncMutex<ChildStdin>,
+    stdout: AsyncMutex<Lines<BufReader<ChildStdout>>>,
+    child: AsyncMutex<Child>,
+    active_turn: AsyncMutex<Option<Arc<LiveTurn>>>,
+}
+
+struct SpawnedAgent {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+}
+
 struct SupervisorState {
     by_request: HashMap<String, Arc<LiveTurn>>,
-    by_session: HashMap<String, String>,
+    by_session: HashMap<String, Arc<LiveSession>>,
 }
 
 pub(crate) struct Supervisor {
@@ -61,22 +75,130 @@ impl Supervisor {
         })
     }
 
-    pub(crate) fn start_turn(
+    pub(crate) async fn create_session(
+        self: &Arc<Self>,
+        gateway_session_id: &str,
+        cwd: &str,
+        mcp_servers: &Value,
+    ) -> Result<String, GatewayError> {
+        if let Some(existing) = self.get_live_session(gateway_session_id)? {
+            return Ok(existing.agent_session_id.clone());
+        }
+
+        let mut spawned = spawn_agent(&self.command).await?;
+        initialize_agent(&mut spawned).await?;
+        let agent_session_id = create_agent_session(&mut spawned, cwd, mcp_servers).await?;
+        let live_session = Arc::new(LiveSession {
+            agent_session_id: agent_session_id.clone(),
+            stdin: AsyncMutex::new(spawned.stdin),
+            stdout: AsyncMutex::new(spawned.stdout),
+            child: AsyncMutex::new(spawned.child),
+            active_turn: AsyncMutex::new(None),
+        });
+
+        let existing_agent_session_id = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
+            state
+                .by_session
+                .get(gateway_session_id)
+                .map(|existing| existing.agent_session_id.clone())
+        };
+        if let Some(existing_agent_session_id) = existing_agent_session_id {
+            terminate_live_session(&live_session).await;
+            return Ok(existing_agent_session_id);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
+        state
+            .by_session
+            .insert(gateway_session_id.to_string(), Arc::clone(&live_session));
+        Ok(agent_session_id)
+    }
+
+    pub(crate) async fn ensure_session_loaded(
+        self: &Arc<Self>,
+        session: SessionRecord,
+    ) -> Result<(), GatewayError> {
+        let _ = self.ensure_live_session(session).await?;
+        Ok(())
+    }
+
+    async fn ensure_live_session(
+        self: &Arc<Self>,
+        session: SessionRecord,
+    ) -> Result<Arc<LiveSession>, GatewayError> {
+        if let Some(existing) = self.get_live_session(&session.session_id)? {
+            return Ok(existing);
+        }
+
+        let agent_session_id = session.agent_session_id.clone().ok_or_else(|| {
+            GatewayError::Internal(anyhow!(
+                "session {} is missing the supervised agent session id",
+                session.session_id
+            ))
+        })?;
+
+        let mut spawned = spawn_agent(&self.command).await?;
+        initialize_agent(&mut spawned).await?;
+        load_agent_session(
+            &mut spawned,
+            &agent_session_id,
+            &session.cwd,
+            &session.mcp_servers,
+        )
+        .await?;
+        let live_session = Arc::new(LiveSession {
+            agent_session_id,
+            stdin: AsyncMutex::new(spawned.stdin),
+            stdout: AsyncMutex::new(spawned.stdout),
+            child: AsyncMutex::new(spawned.child),
+            active_turn: AsyncMutex::new(None),
+        });
+
+        let existing = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
+            state.by_session.get(&session.session_id).cloned()
+        };
+        if let Some(existing) = existing {
+            terminate_live_session(&live_session).await;
+            return Ok(existing);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
+        state
+            .by_session
+            .insert(session.session_id.clone(), Arc::clone(&live_session));
+        Ok(live_session)
+    }
+
+    pub(crate) async fn start_turn(
         self: &Arc<Self>,
         session: SessionRecord,
         request_id: String,
         prompt: Value,
     ) -> Result<Arc<LiveTurn>, GatewayError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
-        if let Some(active_request_id) = state.by_session.get(&session.session_id) {
-            return Err(GatewayError::ActiveTurnConflict {
-                session_id: session.session_id.clone(),
-                request_id: active_request_id.clone(),
-            });
+        let live_session = self.ensure_live_session(session.clone()).await?;
+
+        {
+            let active_turn = live_session.active_turn.lock().await;
+            if let Some(existing) = active_turn.as_ref() {
+                return Err(GatewayError::ActiveTurnConflict {
+                    session_id: session.session_id.clone(),
+                    request_id: existing.request_id.clone(),
+                });
+            }
         }
+
         let (sender, _) = broadcast::channel(128);
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let live_turn = Arc::new(LiveTurn {
@@ -85,15 +207,33 @@ impl Supervisor {
             sender,
             cancel_tx,
         });
-        state.by_session.insert(session.session_id.clone(), request_id.clone());
-        state.by_request.insert(request_id.clone(), live_turn.clone());
-        drop(state);
+        {
+            let mut active_turn = live_session.active_turn.lock().await;
+            *active_turn = Some(Arc::clone(&live_turn));
+        }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
+            state
+                .by_request
+                .insert(request_id.clone(), Arc::clone(&live_turn));
+        }
 
         let supervisor = Arc::clone(self);
-        let live_turn_for_task = live_turn.clone();
+        let live_session_for_task = Arc::clone(&live_session);
+        let live_turn_for_task = Arc::clone(&live_turn);
         tokio::spawn(async move {
             supervisor
-                .run_turn(session, request_id, prompt, live_turn_for_task, cancel_rx)
+                .run_turn(
+                    session,
+                    request_id,
+                    prompt,
+                    live_session_for_task,
+                    live_turn_for_task,
+                    cancel_rx,
+                )
                 .await;
         });
 
@@ -107,18 +247,117 @@ impl Supervisor {
             .and_then(|state| state.by_request.get(request_id).cloned())
     }
 
-    pub(crate) fn cancel_session(&self, session_id: &str) -> Result<Option<String>, GatewayError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))?;
-        let Some(request_id) = state.by_session.get(session_id).cloned() else {
+    pub(crate) async fn cancel_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<String>, GatewayError> {
+        let live_session = self.get_live_session(session_id)?;
+        let Some(live_session) = live_session else {
             return Ok(None);
         };
-        if let Some(turn) = state.by_request.get(&request_id) {
-            let _ = turn.cancel_tx.send(());
+        let active_turn = live_session.active_turn.lock().await;
+        let Some(turn) = active_turn.as_ref() else {
+            return Ok(None);
+        };
+        let _ = turn.cancel_tx.send(());
+        Ok(Some(turn.request_id.clone()))
+    }
+
+    pub(crate) async fn set_mode(
+        self: &Arc<Self>,
+        session: SessionRecord,
+        mode_id: &str,
+    ) -> Result<Vec<String>, GatewayError> {
+        let live_session = self.ensure_live_session(session.clone()).await?;
+        ensure_turn_idle(&live_session, &session.session_id).await?;
+        let request_id = format!("set-mode:{mode_id}");
+        let (_result, notifications) = forward_request(
+            &live_session,
+            &session.session_id,
+            &request_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "session/set_mode",
+                "params": {
+                    "sessionId": live_session.agent_session_id,
+                    "modeId": mode_id,
+                }
+            }),
+        )
+        .await
+        .map_err(|error| GatewayError::Internal(error))?;
+        Ok(notifications)
+    }
+
+    pub(crate) async fn set_config_option(
+        self: &Arc<Self>,
+        session: SessionRecord,
+        config_id: &str,
+        value: Value,
+    ) -> Result<Vec<String>, GatewayError> {
+        let live_session = self.ensure_live_session(session.clone()).await?;
+        ensure_turn_idle(&live_session, &session.session_id).await?;
+        let request_id = format!("set-config:{config_id}");
+        let (_result, notifications) = forward_request(
+            &live_session,
+            &session.session_id,
+            &request_id,
+            json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": live_session.agent_session_id,
+                    "configId": config_id,
+                    "value": value,
+                }
+            }),
+        )
+        .await
+        .map_err(|error| GatewayError::Internal(error))?;
+        Ok(notifications)
+    }
+
+    pub(crate) async fn close_session(
+        self: &Arc<Self>,
+        session: SessionRecord,
+    ) -> Result<(), GatewayError> {
+        if let Some(live_session) = self.get_live_session(&session.session_id)? {
+            let _ = forward_request(
+                &live_session,
+                &session.session_id,
+                "session-close",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "session-close",
+                    "method": "session/close",
+                    "params": {
+                        "sessionId": live_session.agent_session_id,
+                    }
+                }),
+            )
+            .await;
+            self.remove_session(&session.session_id).await;
         }
-        Ok(Some(request_id))
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown_all(&self) {
+        let sessions = match self.state.lock() {
+            Ok(mut state) => {
+                state.by_request.clear();
+                state
+                    .by_session
+                    .drain()
+                    .map(|(_, session)| session)
+                    .collect::<Vec<_>>()
+            }
+            Err(_) => return,
+        };
+        for session in sessions {
+            terminate_live_session(&session).await;
+        }
     }
 
     async fn run_turn(
@@ -126,15 +365,17 @@ impl Supervisor {
         session: SessionRecord,
         request_id: String,
         prompt: Value,
+        live_session: Arc<LiveSession>,
         live_turn: Arc<LiveTurn>,
         mut cancel_rx: mpsc::UnboundedReceiver<()>,
     ) {
+        let mut failed_session = false;
         let terminal = match run_turn_inner(
-            self.command.clone(),
             Arc::clone(&self.store),
             &session,
             &request_id,
             prompt,
+            &live_session,
             &live_turn.sender,
             &mut cancel_rx,
         )
@@ -143,6 +384,7 @@ impl Supervisor {
             Ok(terminal) => terminal,
             Err(error) => {
                 warn!(request_id, error = %error, "turn failed");
+                failed_session = true;
                 StoredTerminalResponse::from_error(-32603, error.to_string(), None)
             }
         };
@@ -150,104 +392,92 @@ impl Supervisor {
         if let Err(error) = self.store.finalize_turn(&request_id, &terminal) {
             warn!(request_id, error = %error.message(), "failed to persist terminal response");
         }
-        let _ = live_turn
-            .sender
-            .send(LiveTurnEvent::Terminal { terminal: terminal.clone() });
-        self.remove_turn(&live_turn.session_id, &live_turn.request_id);
+        let _ = live_turn.sender.send(LiveTurnEvent::Terminal {
+            terminal: terminal.clone(),
+        });
+        self.clear_turn(&session.session_id, &request_id, &live_session)
+            .await;
+        if failed_session {
+            self.remove_session(&session.session_id).await;
+        }
     }
 
-    fn remove_turn(&self, session_id: &str, request_id: &str) {
+    async fn clear_turn(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        live_session: &Arc<LiveSession>,
+    ) {
         if let Ok(mut state) = self.state.lock() {
             state.by_request.remove(request_id);
-            state.by_session.remove(session_id);
         }
+        let mut active_turn = live_session.active_turn.lock().await;
+        if active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.request_id == request_id && turn.session_id == session_id)
+        {
+            *active_turn = None;
+        }
+    }
+
+    async fn remove_session(&self, session_id: &str) {
+        let live_session = match self.state.lock() {
+            Ok(mut state) => {
+                let live_session = state.by_session.remove(session_id);
+                if let Some(session) = live_session.as_ref() {
+                    if let Ok(active_turn) = session.active_turn.try_lock() {
+                        if let Some(turn) = active_turn.as_ref() {
+                            state.by_request.remove(&turn.request_id);
+                        }
+                    }
+                }
+                live_session
+            }
+            Err(_) => None,
+        };
+        if let Some(live_session) = live_session {
+            terminate_live_session(&live_session).await;
+        }
+    }
+
+    fn get_live_session(&self, session_id: &str) -> Result<Option<Arc<LiveSession>>, GatewayError> {
+        self.state
+            .lock()
+            .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))
+            .map(|state| state.by_session.get(session_id).cloned())
     }
 }
 
 async fn run_turn_inner(
-    command: AgentCommand,
     store: Arc<Store>,
     session: &SessionRecord,
     request_id: &str,
     prompt: Value,
+    live_session: &Arc<LiveSession>,
     sender: &broadcast::Sender<LiveTurnEvent>,
     cancel_rx: &mut mpsc::UnboundedReceiver<()>,
 ) -> Result<StoredTerminalResponse> {
-    let mut child = spawn_agent(&command)?;
-    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("agent stdin missing"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("agent stdout missing"))?;
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => debug!(target: "mock-agent", line = %line, "agent stderr"),
-                    Ok(None) => break,
-                    Err(error) => {
-                        debug!(target: "mock-agent", error = %error, "agent stderr read failed");
-                        break;
-                    }
+    let rpc_id = format!("prompt:{request_id}");
+    {
+        let mut stdin = live_session.stdin.lock().await;
+        write_json_line(
+            &mut *stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": live_session.agent_session_id,
+                    "prompt": prompt,
                 }
-            }
-        });
+            }),
+        )
+        .await?;
     }
 
-    let mut lines = BufReader::new(stdout).lines();
-    write_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 0,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientInfo": {"name": "acp-gateway", "version": env!("CARGO_PKG_VERSION")},
-                "clientCapabilities": {}
-            }
-        }),
-    )
-    .await?;
-    read_expected_response(&mut lines, 0).await?;
-
-    write_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-                "id": 1,
-                "method": "session/new",
-                "params": {
-                "cwd": session.cwd.clone(),
-                "mcpServers": session.mcp_servers.clone(),
-            }
-        }),
-    )
-    .await?;
-    let new_result = read_expected_response(&mut lines, 1).await?;
-    let inner_session_id = new_result
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("agent session/new did not return sessionId"))?
-        .to_string();
-
-    write_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": inner_session_id,
-                "prompt": prompt,
-            }
-        }),
-    )
-    .await?;
-
+    let mut stdout = live_session.stdout.lock().await;
     let mut cancel_sent = false;
-    let terminal = loop {
+    loop {
         tokio::select! {
             maybe_cancel = cancel_rx.recv(), if !cancel_sent => {
                 if maybe_cancel.is_some() {
@@ -256,29 +486,23 @@ async fn run_turn_inner(
                         "jsonrpc": "2.0",
                         "method": "session/cancel",
                         "params": {
-                            "sessionId": inner_session_id,
+                            "sessionId": live_session.agent_session_id,
                         }
                     });
-                    if let Err(error) = write_json_line(&mut stdin, &cancel_line).await {
-                        warn!(request_id, error = %error, "failed to forward cancel; killing agent");
-                        let _ = child.start_kill();
+                    let mut stdin = live_session.stdin.lock().await;
+                    if let Err(error) = write_json_line(&mut *stdin, &cancel_line).await {
+                        warn!(request_id, error = %error, "failed to forward cancel; killing supervised agent");
+                        terminate_live_session(live_session).await;
                     }
                 }
             }
-            next_line = lines.next_line() => {
+            next_line = stdout.next_line() => {
                 let Some(line) = next_line.context("failed to read agent stdout")? else {
                     break Err(anyhow!("agent exited before terminal response"));
                 };
                 let mut message: Value = serde_json::from_str(&line)
                     .with_context(|| format!("invalid agent jsonrpc line: {line}"))?;
-                if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                    if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
-                        params.insert(
-                            "sessionId".to_string(),
-                            Value::String(session.session_id.clone()),
-                        );
-                    }
-                    let rewritten_line = serde_json::to_string(&message)?;
+                if let Some(rewritten_line) = rewrite_session_update(&mut message, &session.session_id)? {
                     let seq = store.append_turn_stream_line(
                         request_id,
                         &session.session_id,
@@ -291,38 +515,167 @@ async fn run_turn_inner(
                     });
                     continue;
                 }
-                if message.get("id").and_then(Value::as_i64) == Some(2) {
-                    if let Some(error) = message.get("error") {
-                        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
-                        let message = error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("agent returned an error");
-                        break Ok(StoredTerminalResponse::from_error(code, message, error.get("data").cloned()));
-                    }
-                    break Ok(StoredTerminalResponse::from_result(
-                        message.get("result").cloned().unwrap_or(Value::Null),
-                    ));
+                if message.get("id").and_then(Value::as_str) != Some(rpc_id.as_str()) {
+                    continue;
                 }
+                if let Some(error) = message.get("error") {
+                    let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent returned an error");
+                    break Ok(StoredTerminalResponse::from_error(code, message, error.get("data").cloned()));
+                }
+                break Ok(StoredTerminalResponse::from_result(
+                    message.get("result").cloned().unwrap_or(Value::Null),
+                ));
             }
         }
-    }?;
-
-    let _ = child.start_kill();
-    let _ = child.wait().await;
-    Ok(terminal)
+    }
 }
 
-fn spawn_agent(command: &AgentCommand) -> Result<Child> {
+async fn forward_request(
+    live_session: &Arc<LiveSession>,
+    gateway_session_id: &str,
+    expected_id: &str,
+    request: Value,
+) -> Result<(Value, Vec<String>)> {
+    {
+        let mut stdin = live_session.stdin.lock().await;
+        write_json_line(&mut *stdin, &request).await?;
+    }
+    let mut stdout = live_session.stdout.lock().await;
+    read_expected_response(&mut stdout, expected_id, gateway_session_id).await
+}
+
+async fn spawn_agent(command: &AgentCommand) -> Result<SpawnedAgent> {
     let mut child = Command::new(&command.program);
     child
         .args(&command.args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    child
+    let mut child = child
         .spawn()
-        .with_context(|| format!("failed to spawn {}", command.program.display()))
+        .with_context(|| format!("failed to spawn {}", command.program.display()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("agent stdin missing"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("agent stdout missing"))?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            loop {
+                match lines.next_line().await {
+                    Ok(Some(line)) => debug!(target: "acp-agent", line = %line, "agent stderr"),
+                    Ok(None) => break,
+                    Err(error) => {
+                        debug!(target: "acp-agent", error = %error, "agent stderr read failed");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    Ok(SpawnedAgent {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout).lines(),
+    })
+}
+
+async fn initialize_agent(spawned: &mut SpawnedAgent) -> Result<()> {
+    write_json_line(
+        &mut spawned.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "initialize",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": {"name": "acp-gateway", "version": env!("CARGO_PKG_VERSION")},
+                "clientCapabilities": {}
+            }
+        }),
+    )
+    .await?;
+    read_expected_response(&mut spawned.stdout, "initialize", "initialize").await?;
+    Ok(())
+}
+
+async fn create_agent_session(
+    spawned: &mut SpawnedAgent,
+    cwd: &str,
+    mcp_servers: &Value,
+) -> Result<String> {
+    write_json_line(
+        &mut spawned.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "session-new",
+            "method": "session/new",
+            "params": {
+                "cwd": cwd,
+                "mcpServers": mcp_servers,
+            }
+        }),
+    )
+    .await?;
+    let (result, _) =
+        read_expected_response(&mut spawned.stdout, "session-new", "session-new").await?;
+    result
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| anyhow!("agent session/new did not return sessionId"))
+}
+
+async fn load_agent_session(
+    spawned: &mut SpawnedAgent,
+    agent_session_id: &str,
+    cwd: &str,
+    mcp_servers: &Value,
+) -> Result<()> {
+    write_json_line(
+        &mut spawned.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "session-load",
+            "method": "session/load",
+            "params": {
+                "sessionId": agent_session_id,
+                "cwd": cwd,
+                "mcpServers": mcp_servers,
+            }
+        }),
+    )
+    .await?;
+    let _ = read_expected_response(&mut spawned.stdout, "session-load", "session-load").await?;
+    Ok(())
+}
+
+async fn terminate_live_session(live_session: &Arc<LiveSession>) {
+    let mut child = live_session.child.lock().await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+async fn ensure_turn_idle(
+    live_session: &Arc<LiveSession>,
+    session_id: &str,
+) -> Result<(), GatewayError> {
+    let active_turn = live_session.active_turn.lock().await;
+    if let Some(turn) = active_turn.as_ref() {
+        return Err(GatewayError::ActiveTurnConflict {
+            session_id: session_id.to_string(),
+            request_id: turn.request_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 async fn write_json_line<W>(writer: &mut W, value: &Value) -> Result<()>
@@ -338,19 +691,41 @@ where
 
 async fn read_expected_response(
     lines: &mut Lines<BufReader<ChildStdout>>,
-    expected_id: i64,
-) -> Result<Value> {
+    expected_id: &str,
+    gateway_session_id: &str,
+) -> Result<(Value, Vec<String>)> {
+    let mut notifications = Vec::new();
     loop {
         let Some(line) = lines.next_line().await? else {
             return Err(anyhow!("agent exited before response {expected_id}"));
         };
-        let message: Value = serde_json::from_str(&line)?;
-        if message.get("id").and_then(Value::as_i64) != Some(expected_id) {
+        let mut message: Value = serde_json::from_str(&line)?;
+        if let Some(rewritten_line) = rewrite_session_update(&mut message, gateway_session_id)? {
+            notifications.push(rewritten_line);
+            continue;
+        }
+        if message.get("id").and_then(Value::as_str) != Some(expected_id) {
             continue;
         }
         if let Some(error) = message.get("error") {
             return Err(anyhow!("agent error on {expected_id}: {error}"));
         }
-        return Ok(message.get("result").cloned().unwrap_or(Value::Null));
+        return Ok((
+            message.get("result").cloned().unwrap_or(Value::Null),
+            notifications,
+        ));
     }
+}
+
+fn rewrite_session_update(message: &mut Value, gateway_session_id: &str) -> Result<Option<String>> {
+    if message.get("method").and_then(Value::as_str) != Some("session/update") {
+        return Ok(None);
+    }
+    if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
+        params.insert(
+            "sessionId".to_string(),
+            Value::String(gateway_session_id.to_string()),
+        );
+    }
+    Ok(Some(serde_json::to_string(message)?))
 }

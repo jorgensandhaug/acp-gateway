@@ -48,14 +48,15 @@ pub struct StoredTerminalResponse {
 pub struct OpenClawMeta {
     pub client_id: Option<String>,
     pub request_id: Option<String>,
-    pub draft_revision: Option<String>,
-    pub transport: Option<String>,
     pub session_id: Option<String>,
     pub session_key: Option<String>,
 }
 
 pub fn parse_request_line(line: &str) -> Result<JsonRpcRequest> {
-    let value: Value = serde_json::from_str(line)?;
+    parse_request_value(serde_json::from_str(line)?)
+}
+
+pub fn parse_request_value(value: Value) -> Result<JsonRpcRequest> {
     let object = value
         .as_object()
         .ok_or_else(|| anyhow!("JSON-RPC payload must be an object"))?;
@@ -84,14 +85,6 @@ pub fn parse_openclaw_meta(params: &Value) -> OpenClawMeta {
             .get("openclawRequestId")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned),
-        draft_revision: meta
-            .get("openclawDraftRevision")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        transport: meta
-            .get("openclawTransport")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
         session_id: meta
             .get("openclawSessionId")
             .and_then(Value::as_str)
@@ -107,7 +100,11 @@ pub fn response_line(id: JsonRpcId, result: Value) -> Result<String> {
     response_line_with_meta(id, result, None)
 }
 
-pub fn response_line_with_meta(id: JsonRpcId, result: Value, meta: Option<Value>) -> Result<String> {
+pub fn response_line_with_meta(
+    id: JsonRpcId,
+    result: Value,
+    meta: Option<Value>,
+) -> Result<String> {
     let mut object = Map::new();
     object.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
     object.insert("id".to_string(), serde_json::to_value(id)?);
@@ -126,7 +123,12 @@ pub fn response_line_with_meta(id: JsonRpcId, result: Value, meta: Option<Value>
     Ok(serde_json::to_string(&Value::Object(object))?)
 }
 
-pub fn error_line(id: JsonRpcId, code: i64, message: impl Into<String>, data: Option<Value>) -> Result<String> {
+pub fn error_line(
+    id: JsonRpcId,
+    code: i64,
+    message: impl Into<String>,
+    data: Option<Value>,
+) -> Result<String> {
     Ok(serde_json::to_string(&JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         id,

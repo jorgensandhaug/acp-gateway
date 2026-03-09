@@ -21,6 +21,7 @@ pub(crate) struct SessionRecord {
     pub session_id: String,
     pub cwd: String,
     pub mcp_servers: Value,
+    pub agent_session_id: Option<String>,
     pub lease_client_id: Option<String>,
     pub mode_id: String,
     pub config_options: Value,
@@ -51,8 +52,8 @@ impl Store {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let connection = Connection::open(path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
+        let connection =
+            Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
@@ -70,6 +71,7 @@ impl Store {
         requested_session_id: Option<&str>,
         cwd: &str,
         mcp_servers: &Value,
+        agent_session_id: &str,
         client_id: &str,
         requested_mode: Option<&str>,
     ) -> Result<SessionRecord, GatewayError> {
@@ -94,17 +96,19 @@ impl Store {
                 session_id,
                 cwd,
                 mcp_servers_json,
+                agent_session_id,
                 lease_client_id,
                 mode_id,
                 config_options_json,
                 closed_at_ms,
                 created_at_ms,
                 updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
             params![
                 session_id,
                 cwd,
                 serde_json::to_string(mcp_servers)?,
+                agent_session_id,
                 client_id,
                 mode_id,
                 serde_json::to_string(&config_options)?,
@@ -120,17 +124,30 @@ impl Store {
         &self,
         session_id: &str,
         client_id: &str,
+        cwd: Option<&str>,
+        mcp_servers: Option<&Value>,
     ) -> Result<SessionRecord, GatewayError> {
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
         let record = enforce_lease_inner(&tx, session_id, client_id)?;
+        if cwd.is_some() || mcp_servers.is_some() {
+            tx.execute(
+                "UPDATE sessions
+                 SET cwd = ?2,
+                     mcp_servers_json = ?3,
+                     updated_at_ms = ?4
+                 WHERE session_id = ?1",
+                params![
+                    session_id,
+                    cwd.unwrap_or(&record.cwd),
+                    serde_json::to_string(mcp_servers.unwrap_or(&record.mcp_servers))?,
+                    now_ms(),
+                ],
+            )?;
+        }
         tx.commit()?;
-        Ok(record)
-    }
-
-    pub(crate) fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, GatewayError> {
-        let conn = self.lock_connection()?;
-        Ok(get_session_inner(&conn, session_id)?)
+        get_session_inner(&conn, session_id)?
+            .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))
     }
 
     pub(crate) fn ensure_writer(
@@ -253,7 +270,13 @@ impl Store {
                 started_at_ms,
                 completed_at_ms
              ) VALUES (?1, ?2, ?3, 'in_progress', ?4, NULL, NULL, 0, ?5, NULL)",
-            params![request_id, session_id, client_id, serde_json::to_string(prompt)?, now],
+            params![
+                request_id,
+                session_id,
+                client_id,
+                serde_json::to_string(prompt)?,
+                now
+            ],
         )?;
         tx.commit()?;
         Ok(TurnCreateOutcome::Created)
@@ -314,7 +337,8 @@ impl Store {
             params![request_id, seq, line, now],
         )?;
         if also_history {
-            let history_seq = next_sequence(&tx, "session_history_events", "session_id", session_id)?;
+            let history_seq =
+                next_sequence(&tx, "session_history_events", "session_id", session_id)?;
             tx.execute(
                 "INSERT INTO session_history_events (session_id, seq, message_json, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -406,6 +430,7 @@ impl Store {
               session_id TEXT PRIMARY KEY,
               cwd TEXT NOT NULL,
               mcp_servers_json TEXT NOT NULL,
+              agent_session_id TEXT,
               lease_client_id TEXT,
               mode_id TEXT NOT NULL,
               config_options_json TEXT NOT NULL,
@@ -447,6 +472,7 @@ impl Store {
               ON turns(session_id, status);
             ",
         )?;
+        ensure_column(&conn, "sessions", "agent_session_id", "TEXT")?;
         Ok(())
     }
 
@@ -610,26 +636,42 @@ fn now_ms() -> i64 {
 
 fn get_session_inner(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
     conn.query_row(
-        "SELECT session_id, cwd, mcp_servers_json, lease_client_id, mode_id, config_options_json, closed_at_ms
+        "SELECT session_id, cwd, mcp_servers_json, agent_session_id, lease_client_id, mode_id, config_options_json, closed_at_ms
          FROM sessions
          WHERE session_id = ?1",
         params![session_id],
         |row| {
             let mcp_servers_json: String = row.get(2)?;
-            let config_options_json: String = row.get(5)?;
+            let config_options_json: String = row.get(6)?;
             Ok(SessionRecord {
                 session_id: row.get(0)?,
                 cwd: row.get(1)?,
                 mcp_servers: serde_json::from_str(&mcp_servers_json).map_err(map_json_error)?,
-                lease_client_id: row.get(3)?,
-                mode_id: row.get(4)?,
+                agent_session_id: row.get(3)?,
+                lease_client_id: row.get(4)?,
+                mode_id: row.get(5)?,
                 config_options: serde_json::from_str(&config_options_json).map_err(map_json_error)?,
-                closed_at_ms: row.get(6)?,
+                closed_at_ms: row.get(7)?,
             })
         },
     )
     .optional()
     .map_err(Into::into)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, sql_type: &str) -> Result<()> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for row in rows {
+        if row? == column {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
+        [],
+    )?;
+    Ok(())
 }
 
 fn enforce_lease_inner(
@@ -669,7 +711,9 @@ fn get_turn_inner(conn: &Connection, request_id: &str) -> Result<Option<TurnReco
         |row| {
             let stored_payload: Option<String> = row.get(4)?;
             let response = stored_payload
-                .map(|value| serde_json::from_str::<StoredTerminalResponse>(&value).map_err(map_json_error))
+                .map(|value| {
+                    serde_json::from_str::<StoredTerminalResponse>(&value).map_err(map_json_error)
+                })
                 .transpose()?;
             Ok(TurnRecord {
                 request_id: row.get(0)?,
@@ -702,9 +746,7 @@ fn next_sequence(
     key_column: &str,
     key_value: &str,
 ) -> Result<i64> {
-    let sql = format!(
-        "SELECT COALESCE(MAX(seq), 0) + 1 FROM {table} WHERE {key_column} = ?1"
-    );
+    let sql = format!("SELECT COALESCE(MAX(seq), 0) + 1 FROM {table} WHERE {key_column} = ?1");
     Ok(tx.query_row(&sql, params![key_value], |row| row.get::<_, i64>(0))?)
 }
 
@@ -719,9 +761,5 @@ fn terminal_status(terminal: &StoredTerminalResponse) -> &'static str {
 }
 
 fn map_json_error(error: serde_json::Error) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        0,
-        rusqlite::types::Type::Text,
-        Box::new(error),
-    )
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
 }

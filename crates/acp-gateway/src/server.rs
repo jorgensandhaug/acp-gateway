@@ -1,19 +1,15 @@
-use std::{
-    convert::Infallible,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use acp_shared::{
-    notification_line, parse_openclaw_meta, parse_request_line, response_line,
-    response_line_with_meta, JsonRpcId,
+    notification_line, parse_openclaw_meta, parse_request_value, response_line, JsonRpcId,
 };
 use axum::{
     body::{Body, Bytes},
     extract::State,
-    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue},
+    http::{
+        header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE},
+        HeaderMap, HeaderValue, StatusCode,
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -28,6 +24,7 @@ use tokio::{
 };
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::{
     agent::{AgentCommand, LiveTurnEvent, Supervisor},
@@ -70,6 +67,10 @@ struct SessionNewParams {
 struct SessionLoadParams {
     #[serde(rename = "sessionId")]
     session_id: String,
+    cwd: String,
+    #[serde(default = "default_empty_array")]
+    #[serde(rename = "mcpServers")]
+    mcp_servers: Value,
 }
 
 #[derive(Deserialize)]
@@ -108,7 +109,16 @@ struct SessionCloseParams {
     session_id: String,
 }
 
-pub async fn spawn_gateway(listener: TcpListener, config: GatewayConfig) -> anyhow::Result<GatewayHandle> {
+enum RpcHttpResponse {
+    Accepted,
+    Json(Value),
+    Sse(mpsc::Receiver<String>),
+}
+
+pub async fn spawn_gateway(
+    listener: TcpListener,
+    config: GatewayConfig,
+) -> anyhow::Result<GatewayHandle> {
     let store = Arc::new(Store::open(&config.database_path)?);
     let supervisor = Supervisor::new(
         Arc::clone(&store),
@@ -120,17 +130,20 @@ pub async fn spawn_gateway(listener: TcpListener, config: GatewayConfig) -> anyh
     let state = Arc::new(AppState { store, supervisor });
     let app = Router::new()
         .route("/health", get(health))
-        .route("/acp", post(acp))
-        .with_state(state);
+        .route("/acp", post(acp).get(acp_get))
+        .with_state(Arc::clone(&state));
 
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let supervisor = Arc::clone(&state.supervisor);
     let join_handle = tokio::spawn(async move {
-        axum::serve(listener, app)
+        let result = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
-            .await
+            .await;
+        supervisor.shutdown_all().await;
+        result
     });
 
     Ok(GatewayHandle {
@@ -171,257 +184,340 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
-async fn acp(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let (tx, rx) = mpsc::channel::<String>(64);
-    tokio::spawn(async move {
-        process_body(state, body, tx).await;
-    });
-
-    let stream = ReceiverStream::new(rx).map(|line| Ok::<StreamBytes, Infallible>(StreamBytes::from(format!("{line}\n"))));
+async fn acp_get() -> Response {
     let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
-    (headers, Body::from_stream(stream)).into_response()
+    headers.insert(ALLOW, HeaderValue::from_static("POST"));
+    (StatusCode::METHOD_NOT_ALLOWED, headers).into_response()
 }
 
-async fn process_body(state: Arc<AppState>, body: Bytes, tx: mpsc::Sender<String>) {
-    let body_text = match String::from_utf8(body.to_vec()) {
-        Ok(text) => text,
+async fn acp(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let request = match parse_http_request(&body) {
+        Ok(request) => request,
         Err(error) => {
-            let _ = tx
-                .send(GatewayError::InvalidParams(format!(
-                    "request body must be utf-8 ndjson: {error}"
-                ))
-                .to_jsonrpc_line(None))
-                .await;
-            return;
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                jsonrpc_value(error.to_jsonrpc_line(None)),
+            );
         }
     };
 
-    for raw_line in body_text.lines() {
-        if raw_line.trim().is_empty() {
-            continue;
-        }
-        match parse_request_line(raw_line) {
-            Ok(request) => {
-                let request_id = request.id.clone();
-                if let Err(error) = dispatch_request(Arc::clone(&state), request, &tx).await {
-                    let _ = tx.send(error.to_jsonrpc_line(request_id)).await;
-                }
-            }
-            Err(error) => {
-                let _ = tx
-                    .send(
-                        GatewayError::InvalidParams(format!("invalid json-rpc line: {error}"))
-                            .to_jsonrpc_line(None),
-                    )
-                    .await;
-            }
-        }
+    let rpc_id = request.id.clone();
+    match dispatch_request(Arc::clone(&state), request).await {
+        Ok(response) => into_http_response(response),
+        Err(error) => json_response(StatusCode::OK, jsonrpc_value(error.to_jsonrpc_line(rpc_id))),
     }
+}
+
+fn parse_http_request(body: &Bytes) -> Result<acp_shared::JsonRpcRequest, GatewayError> {
+    let value: Value = serde_json::from_slice(body).map_err(|error| {
+        GatewayError::InvalidParams(format!("invalid json-rpc payload: {error}"))
+    })?;
+    if value.is_array() {
+        return Err(GatewayError::InvalidParams(
+            "JSON-RPC batch requests are not supported on this endpoint".to_string(),
+        ));
+    }
+    parse_request_value(value)
+        .map_err(|error| GatewayError::InvalidParams(format!("invalid json-rpc request: {error}")))
+}
+
+fn into_http_response(response: RpcHttpResponse) -> Response {
+    match response {
+        RpcHttpResponse::Accepted => StatusCode::ACCEPTED.into_response(),
+        RpcHttpResponse::Json(value) => json_response(StatusCode::OK, value),
+        RpcHttpResponse::Sse(rx) => sse_response(rx),
+    }
+}
+
+fn json_response(status: StatusCode, value: Value) -> Response {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    (status, headers, value.to_string()).into_response()
+}
+
+fn sse_response(rx: mpsc::Receiver<String>) -> Response {
+    let stream = ReceiverStream::new(rx).map(|line| {
+        Ok::<StreamBytes, Infallible>(StreamBytes::from(format!(
+            "event: message\ndata: {line}\n\n"
+        )))
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    (headers, Body::from_stream(stream)).into_response()
+}
+
+fn jsonrpc_value(line: String) -> Value {
+    serde_json::from_str(&line).unwrap_or_else(|_| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32603,
+                "message": "failed to serialize JSON-RPC response",
+            }
+        })
+    })
 }
 
 async fn dispatch_request(
     state: Arc<AppState>,
     request: acp_shared::JsonRpcRequest,
-    tx: &mpsc::Sender<String>,
-) -> Result<(), GatewayError> {
+) -> Result<RpcHttpResponse, GatewayError> {
     let request_id = request.id.clone();
     let meta = parse_openclaw_meta(&request.params);
     match request.method.as_str() {
         "initialize" => {
-            if let Some(id) = request_id {
-                let response_meta = meta
-                    .draft_revision
-                    .as_ref()
-                    .map(|draft_revision| json!({ "openclawDraftRevision": draft_revision }));
-                send_line(
-                    tx,
-                    response_line_with_meta(
-                        id,
-                        json!({
-                            "protocolVersion": 1,
-                            "agentCapabilities": {
-                                "loadSession": true
-                            }
-                        }),
-                        response_meta,
-                    )
-                    .map_err(GatewayError::from)?,
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(
+                    id,
+                    json!({
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true
+                        }
+                    }),
                 )
-                .await?;
-            }
-            Ok(())
+                .map_err(GatewayError::from)?,
+            )))
         }
         "session/new" => {
             let params: SessionNewParams = parse_params(request.params)?;
-            let requested_session_id = resolve_session_key(&meta, params.session_id.as_deref())?;
+            let requested_session_id = resolve_session_key(&meta, params.session_id.as_deref())?
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
             let client_id = require_client_id(meta.client_id)?;
-            let session = state
-                .store
-                .create_session(
-                    requested_session_id.as_deref(),
-                    &params.cwd,
-                    &params.mcp_servers,
-                    &client_id,
-                    params.mode.as_deref(),
-                )
-                ?;
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, session.new_result()).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
+            let agent_session_id = state
+                .supervisor
+                .create_session(&requested_session_id, &params.cwd, &params.mcp_servers)
+                .await?;
+            let session = state.store.create_session(
+                Some(&requested_session_id),
+                &params.cwd,
+                &params.mcp_servers,
+                &agent_session_id,
+                &client_id,
+                params.mode.as_deref(),
+            )?;
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(id, session.new_result()).map_err(GatewayError::from)?,
+            )))
         }
         "session/load" => {
             let params: SessionLoadParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let session = state
-                .store
-                .load_session(&params.session_id, &client_id)
-                ?;
-            let history = state
-                .store
-                .list_session_history_lines(&params.session_id)
-                ?;
-            for line in history {
-                send_line(tx, line).await?;
-            }
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, session.load_result()).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
+            let session = state.store.load_session(
+                &params.session_id,
+                &client_id,
+                Some(&params.cwd),
+                Some(&params.mcp_servers),
+            )?;
+            state
+                .supervisor
+                .ensure_session_loaded(session.clone())
+                .await?;
+            let history = state.store.list_session_history_lines(&params.session_id)?;
+            let (tx, rx) = mpsc::channel(64);
+            tokio::spawn(async move {
+                for line in history {
+                    if tx.send(line).await.is_err() {
+                        return;
+                    }
+                }
+                if let Some(id) = request_id {
+                    let _ = tx
+                        .send(
+                            response_line(id, session.load_result()).unwrap_or_else(|error| {
+                                GatewayError::from(error).to_jsonrpc_line(None)
+                            }),
+                        )
+                        .await;
+                }
+            });
+            Ok(RpcHttpResponse::Sse(rx))
         }
         "session/prompt" => {
             let params: SessionPromptParams = parse_params(request.params.clone())?;
             let client_id = require_client_id(meta.client_id)?;
             let openclaw_request_id = require_request_id(meta.request_id)?;
-            let session = state
-                .store
-                .ensure_writer(&params.session_id, &client_id)
-                ?;
+            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
 
-            let outcome = state
-                .store
-                .create_turn(
-                    &openclaw_request_id,
-                    &params.session_id,
-                    &client_id,
-                    &params.prompt,
-                )
-                ?;
+            let outcome = state.store.create_turn(
+                &openclaw_request_id,
+                &params.session_id,
+                &client_id,
+                &params.prompt,
+            )?;
 
-            match outcome {
-                TurnCreateOutcome::Existing(turn) => {
-                    replay_turn(state, &turn, request_id, tx).await?;
-                    Ok(())
-                }
-                TurnCreateOutcome::Created => {
-                    let history_lines = user_prompt_history(&params.session_id, &params.prompt)?;
-                    state
-                        .store
-                        .append_session_history_lines(&params.session_id, &history_lines)
-                        ?;
-                    let live_turn = match state
-                        .supervisor
-                        .start_turn(session, openclaw_request_id.clone(), params.prompt.clone())
-                    {
-                        Ok(turn) => turn,
-                        Err(error) => {
-                            let terminal = acp_shared::StoredTerminalResponse::from_error(
-                                error.code(),
-                                error.message(),
-                                error.data(),
-                            );
-                            if let Err(store_error) = state.store.finalize_turn(&openclaw_request_id, &terminal) {
-                                warn!(request_id = %openclaw_request_id, error = %store_error.message(), "failed to persist startup error");
-                            }
-                            if let Some(id) = request_id {
-                                send_line(tx, terminal.to_line(id).map_err(GatewayError::from)?).await?;
-                            }
-                            return Ok(());
+            let (tx, rx) = mpsc::channel(64);
+            let state_for_task = Arc::clone(&state);
+            tokio::spawn(async move {
+                let result: Result<(), GatewayError> = async {
+                    match outcome {
+                        TurnCreateOutcome::Existing(turn) => {
+                            replay_turn(state_for_task, &turn, request_id, &tx).await
                         }
-                    };
-                    replay_live_turn(state, &openclaw_request_id, request_id, live_turn, tx).await?;
-                    Ok(())
+                        TurnCreateOutcome::Created => {
+                            let history_lines =
+                                user_prompt_history(&params.session_id, &params.prompt)?;
+                            state_for_task
+                                .store
+                                .append_session_history_lines(&params.session_id, &history_lines)?;
+                            match state_for_task
+                                .supervisor
+                                .start_turn(
+                                    session,
+                                    openclaw_request_id.clone(),
+                                    params.prompt.clone(),
+                                )
+                                .await
+                            {
+                                Ok(turn) => {
+                                    replay_live_turn(
+                                        state_for_task,
+                                        &openclaw_request_id,
+                                        request_id,
+                                        turn,
+                                        &tx,
+                                    )
+                                    .await
+                                }
+                                Err(error) => {
+                                    let terminal = acp_shared::StoredTerminalResponse::from_error(
+                                        error.code(),
+                                        error.message(),
+                                        error.data(),
+                                    );
+                                    if let Err(store_error) = state_for_task
+                                        .store
+                                        .finalize_turn(&openclaw_request_id, &terminal)
+                                    {
+                                        warn!(
+                                            request_id = %openclaw_request_id,
+                                            error = %store_error.message(),
+                                            "failed to persist startup error"
+                                        );
+                                    }
+                                    if let Some(id) = request_id {
+                                        send_line(
+                                            &tx,
+                                            terminal.to_line(id).map_err(GatewayError::from)?,
+                                        )
+                                        .await?;
+                                    }
+                                    Ok(())
+                                }
+                            }
+                        }
+                    }
                 }
-            }
+                .await;
+                if let Err(error) = result {
+                    let _ = tx.send(error.to_jsonrpc_line(None)).await;
+                }
+            });
+            Ok(RpcHttpResponse::Sse(rx))
         }
         "session/cancel" => {
             let params: SessionCancelParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            state
-                .store
-                .ensure_writer(&params.session_id, &client_id)
-                ?;
-            if let Some(active_request_id) = state
-                .supervisor
-                .cancel_session(&params.session_id)
-                ?
+            state.store.ensure_writer(&params.session_id, &client_id)?;
+            if let Some(active_request_id) =
+                state.supervisor.cancel_session(&params.session_id).await?
             {
-                state
-                    .store
-                    .mark_cancel_requested(&active_request_id)
-                    ?;
+                state.store.mark_cancel_requested(&active_request_id)?;
             }
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, Value::Null).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(id, Value::Null).map_err(GatewayError::from)?,
+            )))
         }
         "session/set_mode" => {
             let params: SessionSetModeParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
+            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let notifications = state
+                .supervisor
+                .set_mode(session.clone(), &params.mode_id)
+                .await?;
             let session = state
                 .store
-                .set_mode(&params.session_id, &client_id, &params.mode_id)
-                ?;
-            let update_line = current_mode_update(&session)?;
+                .set_mode(&params.session_id, &client_id, &params.mode_id)?;
+            let history_lines = if notifications.is_empty() {
+                vec![current_mode_update(&session)?]
+            } else {
+                notifications
+            };
             state
                 .store
-                .append_session_history_lines(&params.session_id, &[update_line.clone()])
-                ?;
-            send_line(tx, update_line).await?;
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, session.mode_result()).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
+                .append_session_history_lines(&params.session_id, &history_lines)?;
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(id, session.mode_result()).map_err(GatewayError::from)?,
+            )))
         }
         "session/set_config_option" => {
             let params: SessionSetConfigParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let session = state
-                .store
-                .set_config_option(&params.session_id, &client_id, &params.config_id, params.value)
-                ?;
-            let update_line = config_options_update(&session)?;
+            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let notifications = state
+                .supervisor
+                .set_config_option(session.clone(), &params.config_id, params.value.clone())
+                .await?;
+            let session = state.store.set_config_option(
+                &params.session_id,
+                &client_id,
+                &params.config_id,
+                params.value,
+            )?;
+            let history_lines = if notifications.is_empty() {
+                vec![config_options_update(&session)?]
+            } else {
+                notifications
+            };
             state
                 .store
-                .append_session_history_lines(&params.session_id, &[update_line.clone()])
-                ?;
-            send_line(tx, update_line).await?;
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, session.config_result()).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
+                .append_session_history_lines(&params.session_id, &history_lines)?;
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(id, session.config_result()).map_err(GatewayError::from)?,
+            )))
         }
         "session/close" => {
             let params: SessionCloseParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let _ = state.supervisor.cancel_session(&params.session_id);
-            state
-                .store
-                .close_session(&params.session_id, &client_id)
-                ?;
-            if let Some(id) = request_id {
-                send_line(tx, response_line(id, Value::Null).map_err(GatewayError::from)?).await?;
-            }
-            Ok(())
-        }
-        _ => {
-            Err(GatewayError::InvalidParams(format!(
-                "unsupported method {}",
-                request.method
+            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let _ = state.supervisor.cancel_session(&params.session_id).await;
+            state.supervisor.close_session(session).await?;
+            state.store.close_session(&params.session_id, &client_id)?;
+            let Some(id) = request_id else {
+                return Ok(RpcHttpResponse::Accepted);
+            };
+            Ok(RpcHttpResponse::Json(jsonrpc_value(
+                response_line(id, Value::Null).map_err(GatewayError::from)?,
             )))
         }
+        _ => Err(GatewayError::InvalidParams(format!(
+            "unsupported method {}",
+            request.method
+        ))),
     }
 }
 
@@ -432,19 +528,15 @@ async fn replay_turn(
     tx: &mpsc::Sender<String>,
 ) -> Result<(), GatewayError> {
     if turn.status == "in_progress" {
-        let live_turn = state
-            .supervisor
-            .get_turn(&turn.request_id)
-            .ok_or_else(|| GatewayError::Internal(anyhow::anyhow!(
+        let live_turn = state.supervisor.get_turn(&turn.request_id).ok_or_else(|| {
+            GatewayError::Internal(anyhow::anyhow!(
                 "turn {} is marked in_progress but has no live process",
                 turn.request_id
-            )))?;
+            ))
+        })?;
         replay_live_turn(state, &turn.request_id, rpc_id, live_turn, tx).await
     } else {
-        let stream_lines = state
-            .store
-            .list_turn_stream_lines(&turn.request_id)
-            ?;
+        let stream_lines = state.store.list_turn_stream_lines(&turn.request_id)?;
         for (_, line) in stream_lines {
             send_line(tx, line).await?;
         }
@@ -463,10 +555,7 @@ async fn replay_live_turn(
     tx: &mpsc::Sender<String>,
 ) -> Result<(), GatewayError> {
     let mut receiver = live_turn.sender.subscribe();
-    let stored_lines = state
-        .store
-        .list_turn_stream_lines(request_id)
-        ?;
+    let stored_lines = state.store.list_turn_stream_lines(request_id)?;
     let mut last_seq = 0_i64;
     for (seq, line) in stored_lines {
         last_seq = seq;
