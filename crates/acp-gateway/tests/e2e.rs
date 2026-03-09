@@ -5,7 +5,7 @@ use std::{
 };
 
 use acp_gateway::{spawn_gateway, GatewayConfig, GatewayHandle};
-use reqwest::{Client, Response};
+use reqwest::{Client, Response, StatusCode};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -279,6 +279,137 @@ async fn restart_recovery_reloads_history_and_prompt_replay() {
     server2.shutdown().await;
 }
 
+#[tokio::test]
+async fn initialize_rejects_unsupported_protocol_version() {
+    let mut server = start_server("initialize-protocol-version").await;
+    let mut request = initialize_request(0, "client-a");
+    request["params"]["protocolVersion"] = json!(2);
+
+    let response = post_request(&server, &request).await.unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::OK,
+        json!(0),
+        -32602,
+        "initialize protocolVersion must be 1",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn malformed_json_returns_bad_request_jsonrpc_error() {
+    let mut server = start_server("malformed-json").await;
+
+    let response = post_raw_request(&server, b"{\"jsonrpc\":\"2.0\"".to_vec())
+        .await
+        .unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::BAD_REQUEST,
+        Value::Null,
+        -32602,
+        "invalid json-rpc payload",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn batch_requests_return_bad_request_jsonrpc_error() {
+    let mut server = start_server("batch-request").await;
+
+    let response = post_raw_request(&server, serde_json::to_vec(&json!([])).unwrap())
+        .await
+        .unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::BAD_REQUEST,
+        Value::Null,
+        -32602,
+        "batch requests are not supported",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsupported_jsonrpc_version_returns_bad_request_jsonrpc_error() {
+    let mut server = start_server("bad-jsonrpc").await;
+
+    let response = post_raw_request(
+        &server,
+        serde_json::to_vec(&json!({
+            "jsonrpc": "1.0",
+            "id": 9,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1
+            }
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::BAD_REQUEST,
+        Value::Null,
+        -32602,
+        "unsupported jsonrpc version",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_new_requires_openclaw_client_id_meta() {
+    let mut server = start_server("missing-client-id").await;
+    let mut request = session_new_request(1, "client-a", "missing-client-id");
+    request["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("openclawClientId");
+
+    let response = post_request(&server, &request).await.unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::OK,
+        json!(1),
+        -32602,
+        "_meta.openclawClientId is required",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_prompt_requires_openclaw_request_id_meta() {
+    let mut server = start_server("missing-request-id").await;
+    let mut request = prompt_request(2, "session-123", "client-a", "request-123", "hello");
+    request["params"]["_meta"]
+        .as_object_mut()
+        .unwrap()
+        .remove("openclawRequestId");
+
+    let response = post_request(&server, &request).await.unwrap();
+    assert_jsonrpc_error(
+        response,
+        StatusCode::OK,
+        json!(2),
+        -32602,
+        "_meta.openclawRequestId is required",
+    )
+    .await;
+
+    server.shutdown().await;
+}
+
 async fn start_server(_name: &str) -> TestServer {
     let tempdir = new_tempdir();
     let db_path = tempdir.path().join("gateway.sqlite3");
@@ -341,12 +472,16 @@ async fn create_session(server: &TestServer, client_id: &str, session_key: &str)
 }
 
 async fn post_request(server: &TestServer, body: &Value) -> reqwest::Result<Response> {
+    post_raw_request(server, serde_json::to_vec(body).unwrap()).await
+}
+
+async fn post_raw_request(server: &TestServer, body: Vec<u8>) -> reqwest::Result<Response> {
     server
         .client
         .post(format!("{}/acp", server.base_url))
         .header("accept", "application/json, text/event-stream")
         .header("content-type", "application/json")
-        .body(serde_json::to_vec(body).unwrap())
+        .body(body)
         .send()
         .await
 }
@@ -372,6 +507,27 @@ async fn decode_response(response: Response) -> Vec<Value> {
         return Vec::new();
     }
     vec![serde_json::from_str(&body).unwrap()]
+}
+
+async fn assert_jsonrpc_error(
+    response: Response,
+    expected_status: StatusCode,
+    expected_id: Value,
+    expected_code: i64,
+    expected_message_fragment: &str,
+) {
+    assert_eq!(response.status(), expected_status);
+    assert_content_type(&response, "application/json");
+    let lines = decode_response(response).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["id"], expected_id);
+    let error = lines[0].get("error").unwrap();
+    assert_eq!(error["code"], json!(expected_code));
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(expected_message_fragment),
+        "expected `{expected_message_fragment}` in `{message}`"
+    );
 }
 
 fn decode_sse_messages(body: &str) -> Vec<Value> {

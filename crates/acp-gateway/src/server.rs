@@ -32,6 +32,8 @@ use crate::{
     error::GatewayError,
 };
 
+const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub database_path: PathBuf,
@@ -49,6 +51,12 @@ pub struct GatewayHandle {
     local_addr: SocketAddr,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<std::io::Result<()>>,
+}
+
+#[derive(Deserialize)]
+struct InitializeParams {
+    #[serde(rename = "protocolVersion")]
+    protocol_version: u16,
 }
 
 #[derive(Deserialize)]
@@ -274,6 +282,7 @@ async fn dispatch_request(
     let meta = parse_openclaw_meta(&request.params);
     match request.method.as_str() {
         "initialize" => {
+            validate_initialize_request(request.params)?;
             let Some(id) = request_id else {
                 return Ok(RpcHttpResponse::Accepted);
             };
@@ -281,7 +290,7 @@ async fn dispatch_request(
                 response_line(
                     id,
                     json!({
-                        "protocolVersion": 1,
+                        "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
                         "agentCapabilities": {
                             "loadSession": true
                         }
@@ -625,6 +634,16 @@ async fn send_line(tx: &mpsc::Sender<String>, line: String) -> Result<(), Gatewa
 fn parse_params<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, GatewayError> {
     serde_json::from_value(params)
         .map_err(|error| GatewayError::InvalidParams(format!("invalid params: {error}")))
+}
+
+fn validate_initialize_request(params: Value) -> Result<(), GatewayError> {
+    let params: InitializeParams = parse_params(params)?;
+    if params.protocol_version != SUPPORTED_PROTOCOL_VERSION {
+        return Err(GatewayError::InvalidParams(format!(
+            "initialize protocolVersion must be {SUPPORTED_PROTOCOL_VERSION}"
+        )));
+    }
+    Ok(())
 }
 
 fn require_client_id(client_id: Option<String>) -> Result<String, GatewayError> {
