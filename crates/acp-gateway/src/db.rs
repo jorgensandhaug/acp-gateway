@@ -506,6 +506,7 @@ impl SessionRecord {
     pub(crate) fn new_result(&self) -> Value {
         json!({
             "sessionId": self.session_id,
+            "cwd": self.cwd,
             "modes": self.modes_value(),
             "configOptions": self.config_options_value(),
         })
@@ -513,6 +514,7 @@ impl SessionRecord {
 
     pub(crate) fn load_result(&self) -> Value {
         json!({
+            "cwd": self.cwd,
             "modes": self.modes_value(),
             "configOptions": self.config_options_value(),
         })

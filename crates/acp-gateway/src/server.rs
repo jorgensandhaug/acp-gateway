@@ -1,8 +1,17 @@
-use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    env, fs,
+    io::ErrorKind,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use acp_shared::{
     notification_line, parse_openclaw_meta, parse_request_value, response_line, JsonRpcId,
 };
+use anyhow::anyhow;
 use axum::{
     body::{Body, Bytes},
     extract::State,
@@ -61,7 +70,8 @@ struct InitializeParams {
 
 #[derive(Deserialize)]
 struct SessionNewParams {
-    cwd: String,
+    #[serde(default)]
+    cwd: Option<String>,
     #[serde(default, rename = "sessionId")]
     session_id: Option<String>,
     #[serde(default = "default_empty_array")]
@@ -75,7 +85,8 @@ struct SessionNewParams {
 struct SessionLoadParams {
     #[serde(rename = "sessionId")]
     session_id: String,
-    cwd: String,
+    #[serde(default)]
+    cwd: Option<String>,
     #[serde(default = "default_empty_array")]
     #[serde(rename = "mcpServers")]
     mcp_servers: Value,
@@ -304,13 +315,14 @@ async fn dispatch_request(
             let requested_session_id = resolve_session_key(&meta, params.session_id.as_deref())?
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let client_id = require_client_id(meta.client_id)?;
+            let cwd = resolve_session_cwd(params.cwd.as_deref())?;
             let agent_session_id = state
                 .supervisor
-                .create_session(&requested_session_id, &params.cwd, &params.mcp_servers)
+                .create_session(&requested_session_id, &cwd, &params.mcp_servers)
                 .await?;
             let session = state.store.create_session(
                 Some(&requested_session_id),
-                &params.cwd,
+                &cwd,
                 &params.mcp_servers,
                 &agent_session_id,
                 &client_id,
@@ -326,10 +338,11 @@ async fn dispatch_request(
         "session/load" => {
             let params: SessionLoadParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
+            let cwd = resolve_load_session_cwd(params.cwd.as_deref())?;
             let session = state.store.load_session(
                 &params.session_id,
                 &client_id,
-                Some(&params.cwd),
+                cwd.as_deref(),
                 Some(&params.mcp_servers),
             )?;
             state
@@ -656,6 +669,90 @@ fn require_request_id(request_id: Option<String>) -> Result<String, GatewayError
     request_id.ok_or_else(|| {
         GatewayError::InvalidParams("_meta.openclawRequestId is required".to_string())
     })
+}
+
+fn resolve_session_cwd(raw_cwd: Option<&str>) -> Result<String, GatewayError> {
+    let cwd = match raw_cwd.and_then(normalize_cwd) {
+        Some(cwd) => cwd,
+        None => resolve_home_dir().ok_or_else(|| {
+            GatewayError::Internal(anyhow!(
+                "could not resolve a fallback home directory for ACP sessions"
+            ))
+        })?,
+    };
+    validate_session_cwd(&cwd)?;
+    Ok(cwd)
+}
+
+fn resolve_load_session_cwd(raw_cwd: Option<&str>) -> Result<Option<String>, GatewayError> {
+    match raw_cwd.and_then(normalize_cwd) {
+        Some(cwd) => {
+            validate_session_cwd(&cwd)?;
+            Ok(Some(cwd))
+        }
+        None => Ok(None),
+    }
+}
+
+fn normalize_cwd(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn resolve_home_dir() -> Option<String> {
+    if let Some(home) = env::var_os("HOME")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| normalize_cwd(&value))
+    {
+        return Some(home);
+    }
+
+    if let Some(home) = env::var_os("USERPROFILE")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| normalize_cwd(&value))
+    {
+        return Some(home);
+    }
+
+    let home_drive = env::var_os("HOMEDRIVE")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| normalize_cwd(&value));
+    let home_path = env::var_os("HOMEPATH")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| normalize_cwd(&value));
+    match (home_drive, home_path) {
+        (Some(home_drive), Some(home_path)) => Some(format!("{home_drive}{home_path}")),
+        _ => None,
+    }
+}
+
+fn validate_session_cwd(cwd: &str) -> Result<(), GatewayError> {
+    let path = Path::new(cwd);
+    if !path.is_absolute() {
+        return Err(GatewayError::InvalidParams(format!(
+            "working directory must be an absolute path on the gateway host: {cwd}"
+        )));
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(GatewayError::InvalidParams(format!(
+            "working directory is not a directory on the gateway host: {cwd}"
+        ))),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(GatewayError::InvalidParams(
+            format!("working directory does not exist on the gateway host: {cwd}"),
+        )),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Err(GatewayError::InvalidParams(format!(
+                "working directory is not accessible on the gateway host: {cwd}"
+            )))
+        }
+        Err(error) => Err(GatewayError::Internal(anyhow!(
+            "failed to validate working directory {cwd}: {error}"
+        ))),
+    }
 }
 
 fn resolve_session_key(

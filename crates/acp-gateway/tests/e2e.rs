@@ -389,6 +389,116 @@ async fn session_new_requires_openclaw_client_id_meta() {
 }
 
 #[tokio::test]
+async fn session_new_without_cwd_uses_remote_home_directory() {
+    let mut server = start_server("fallback-home").await;
+    assert_initialize(&server, "client-a").await;
+
+    let lines = post_messages(
+        &server,
+        &session_new_request_with_cwd(1, "client-a", "fallback-home", None),
+    )
+    .await;
+
+    assert_eq!(
+        lines[0]["result"]["cwd"],
+        Value::String(expected_home_dir())
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_load_without_cwd_preserves_existing_session_directory() {
+    let mut server = start_server("load-preserves-cwd").await;
+    assert_initialize(&server, "client-a").await;
+
+    let expected_cwd = expected_home_dir();
+    let session_lines = post_messages(
+        &server,
+        &session_new_request_with_cwd(
+            1,
+            "client-a",
+            "load-preserves-cwd",
+            Some(expected_cwd.as_str()),
+        ),
+    )
+    .await;
+    let session_id = session_lines[0]["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lines = post_messages(
+        &server,
+        &load_request_with_cwd(2, &session_id, "client-a", None),
+    )
+    .await;
+
+    assert_eq!(
+        lines.last().unwrap()["result"]["cwd"],
+        Value::String(expected_cwd)
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_new_rejects_relative_cwd() {
+    let mut server = start_server("relative-cwd").await;
+    assert_initialize(&server, "client-a").await;
+
+    let response = post_request(
+        &server,
+        &session_new_request_with_cwd(1, "client-a", "relative-cwd", Some("relative/path")),
+    )
+    .await
+    .unwrap();
+
+    assert_jsonrpc_error(
+        response,
+        StatusCode::OK,
+        json!(1),
+        -32602,
+        "working directory must be an absolute path",
+    )
+    .await;
+    assert_eq!(
+        count_method(&read_log_entries(&server.log_path), "process_started"),
+        0
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_new_rejects_missing_cwd_directory() {
+    let mut server = start_server("missing-cwd").await;
+    assert_initialize(&server, "client-a").await;
+
+    let missing = format!("/tmp/acp-gateway-missing-{}", uuid::Uuid::new_v4());
+    let response = post_request(
+        &server,
+        &session_new_request_with_cwd(1, "client-a", "missing-cwd", Some(&missing)),
+    )
+    .await
+    .unwrap();
+
+    assert_jsonrpc_error(
+        response,
+        StatusCode::OK,
+        json!(1),
+        -32602,
+        "working directory does not exist",
+    )
+    .await;
+    assert_eq!(
+        count_method(&read_log_entries(&server.log_path), "process_started"),
+        0
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_prompt_requires_openclaw_request_id_meta() {
     let mut server = start_server("missing-request-id").await;
     let mut request = prompt_request(2, "session-123", "client-a", "request-123", "hello");
@@ -564,35 +674,56 @@ fn initialize_request(id: i64, client_id: &str) -> Value {
 }
 
 fn session_new_request(id: i64, client_id: &str, session_key: &str) -> Value {
+    let cwd = expected_home_dir();
+    session_new_request_with_cwd(id, client_id, session_key, Some(&cwd))
+}
+
+fn session_new_request_with_cwd(
+    id: i64,
+    client_id: &str,
+    session_key: &str,
+    cwd: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "mcpServers": [],
+        "_meta": {
+            "openclawClientId": client_id,
+            "openclawSessionId": session_key,
+            "openclawSessionKey": session_key
+        }
+    });
+    if let Some(cwd) = cwd {
+        params["cwd"] = Value::String(cwd.to_string());
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/new",
-        "params": {
-            "cwd": "/home/test/openclaw",
-            "mcpServers": [],
-            "_meta": {
-                "openclawClientId": client_id,
-                "openclawSessionId": session_key,
-                "openclawSessionKey": session_key
-            }
-        }
+        "params": params
     })
 }
 
 fn load_request(id: i64, session_id: &str, client_id: &str) -> Value {
+    let cwd = expected_home_dir();
+    load_request_with_cwd(id, session_id, client_id, Some(&cwd))
+}
+
+fn load_request_with_cwd(id: i64, session_id: &str, client_id: &str, cwd: Option<&str>) -> Value {
+    let mut params = json!({
+        "sessionId": session_id,
+        "mcpServers": [],
+        "_meta": {
+            "openclawClientId": client_id
+        }
+    });
+    if let Some(cwd) = cwd {
+        params["cwd"] = Value::String(cwd.to_string());
+    }
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "method": "session/load",
-        "params": {
-            "sessionId": session_id,
-            "cwd": "/home/test/openclaw",
-            "mcpServers": [],
-            "_meta": {
-                "openclawClientId": client_id
-            }
-        }
+        "params": params
     })
 }
 
@@ -764,6 +895,13 @@ fn count_method(entries: &[Value], method: &str) -> usize {
                 && entry.get("method").and_then(Value::as_str) == Some(method)
         })
         .count()
+}
+
+fn expected_home_dir() -> String {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|value| value.to_string_lossy().to_string())
+        .expect("test environment must expose HOME or USERPROFILE")
 }
 
 impl TestServer {
