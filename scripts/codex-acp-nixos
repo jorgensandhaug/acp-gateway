@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The upstream codex-acp npm package ships a generic Linux binary that expects
+# shared libraries in FHS locations. On NixOS, compute the required library
+# path explicitly before launching the agent.
+readonly CODEX_ACP_LIBS_DEFAULT="$(
+  nix eval --impure --raw --expr \
+    '(with import <nixpkgs> {}; lib.makeLibraryPath [ libcap xz openssl zlib stdenv.cc.cc ])'
+)"
+readonly CODEX_ACP_LIBS="${CODEX_ACP_LIBS:-$CODEX_ACP_LIBS_DEFAULT}"
+
+export NIX_LD_LIBRARY_PATH="${CODEX_ACP_LIBS}${NIX_LD_LIBRARY_PATH:+:${NIX_LD_LIBRARY_PATH}}"
+export LD_LIBRARY_PATH="${CODEX_ACP_LIBS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+# Avoid leaking the parent Codex harness session into the supervised child.
+unset CODEX_HOME
+unset CODEX_THREAD_ID
+unset CODEX_MANAGED_BY_BUN
+unset CODEX_CI
+
+exec /run/current-system/sw/bin/npx --yes @zed-industries/codex-acp "$@"
