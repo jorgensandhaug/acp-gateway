@@ -445,11 +445,31 @@ impl Supervisor {
         .await
         {
             Ok(terminal) => terminal,
-            Err(error) => {
-                warn!(request_id, error = %error, "turn failed");
-                failed_session = true;
-                StoredTerminalResponse::from_error(-32603, error.to_string(), None)
-            }
+            Err(error) => match persisted_terminal_response(&self.store, &request_id) {
+                Ok(Some(terminal)) => {
+                    warn!(
+                        request_id,
+                        error = %error,
+                        "turn stopped after a terminal response was already persisted"
+                    );
+                    terminal
+                }
+                Ok(None) => {
+                    warn!(request_id, error = %error, "turn failed");
+                    failed_session = true;
+                    StoredTerminalResponse::from_error(-32603, error.to_string(), None)
+                }
+                Err(store_error) => {
+                    warn!(
+                        request_id,
+                        error = %error,
+                        store_error = %store_error.message(),
+                        "turn failed and persisted terminal lookup also failed"
+                    );
+                    failed_session = true;
+                    StoredTerminalResponse::from_error(-32603, error.to_string(), None)
+                }
+            },
         };
 
         if let Err(error) = self.store.finalize_turn(&request_id, &terminal) {
@@ -648,6 +668,16 @@ async fn run_turn_inner(
             }
         }
     }
+}
+
+fn persisted_terminal_response(
+    store: &Store,
+    request_id: &str,
+) -> Result<Option<StoredTerminalResponse>, GatewayError> {
+    Ok(store
+        .get_turn(request_id)?
+        .and_then(|turn| (turn.status != "in_progress").then_some(turn.response))
+        .flatten())
 }
 
 async fn forward_request(

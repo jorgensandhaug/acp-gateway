@@ -483,6 +483,24 @@ async fn dispatch_request(
             let params: SessionPromptParams = parse_params(request.params.clone())?;
             let client_id = require_client_id(meta.client_id)?;
             let openclaw_request_id = require_request_id(meta.request_id)?;
+            if let Some(existing_turn) = state.store.get_turn(&openclaw_request_id)? {
+                if existing_turn.session_id != params.session_id {
+                    return Err(GatewayError::RequestConflict {
+                        request_id: openclaw_request_id,
+                        session_id: existing_turn.session_id,
+                    });
+                }
+                let (tx, rx) = mpsc::channel(64);
+                let state_for_task = Arc::clone(&state);
+                let rpc_id = request_id.clone();
+                tokio::spawn(async move {
+                    let result = replay_turn(state_for_task, &existing_turn, rpc_id, &tx).await;
+                    if let Err(error) = result {
+                        let _ = tx.send(error.to_jsonrpc_line(None)).await;
+                    }
+                });
+                return Ok(RpcHttpResponse::Sse(rx));
+            }
             let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
             handle_reclaimed_lease(&state, &lease).await?;
             let session = lease.session;

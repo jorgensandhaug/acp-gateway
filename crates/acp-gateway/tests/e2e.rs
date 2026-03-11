@@ -398,6 +398,17 @@ async fn reclaimed_lease_fences_stale_active_turn() {
     .await;
     assert_eq!(terminal_stop_reason(&reclaimed), "end_turn");
 
+    let original_live = prompt_task.await.unwrap();
+    let live_error = terminal_error(&original_live);
+    assert_eq!(live_error["code"], json!(-32009));
+    assert!(live_error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("reclaimed")));
+
+    let stored_terminal = stored_turn_response(&server.db_path, "reclaim-a");
+    assert_eq!(stored_terminal["is_error"], json!(true));
+    assert_eq!(stored_terminal["payload"], live_error);
+
     let original = post_messages(
         &server,
         &prompt_request(
@@ -413,12 +424,76 @@ async fn reclaimed_lease_fences_stale_active_turn() {
         .iter()
         .find_map(|line| line.get("error"))
         .expect("replayed stale turn should terminate with an error");
-    assert_eq!(original_error["code"], json!(-32009));
-    assert!(original_error["message"]
+    assert_eq!(original_error, &stored_terminal["payload"]);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_request_id_replays_fenced_terminal_after_reclaim() {
+    let mut server = start_server("replay-stale-request-after-reclaim").await;
+    assert_initialize(&server, "client-a").await;
+
+    let session_id =
+        create_session(&server, "client-a", "replay-stale-request-after-reclaim").await;
+    let prompt_server = server.base_url.clone();
+    let prompt_client = server.client.clone();
+    let prompt_body = prompt_request(
+        2,
+        &session_id,
+        "client-a",
+        "stale-replay",
+        "long running [delay_ms=500]",
+    );
+
+    let prompt_task: JoinHandle<Vec<Value>> = tokio::spawn(async move {
+        let response = prompt_client
+            .post(format!("{prompt_server}/acp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&prompt_body).unwrap())
+            .send()
+            .await
+            .unwrap();
+        decode_response(response).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    expire_session_lease(&server.db_path, &session_id);
+
+    let reclaimed = post_messages(
+        &server,
+        &prompt_request(3, &session_id, "client-b", "reclaim-b", "after reclaim"),
+    )
+    .await;
+    assert_eq!(terminal_stop_reason(&reclaimed), "end_turn");
+
+    let replay = post_messages(
+        &server,
+        &prompt_request(
+            4,
+            &session_id,
+            "client-a",
+            "stale-replay",
+            "long running [delay_ms=500]",
+        ),
+    )
+    .await;
+    let replay_error = terminal_error(&replay);
+    let stored_terminal = stored_turn_response(&server.db_path, "stale-replay");
+    assert_eq!(stored_terminal["is_error"], json!(true));
+    assert_eq!(replay_error, stored_terminal["payload"]);
+    assert_eq!(replay_error["code"], json!(-32009));
+    assert!(replay_error["message"]
         .as_str()
         .is_some_and(|message| message.contains("reclaimed")));
+    assert_ne!(
+        replay_error["message"],
+        json!("writer lease for session ".to_string() + &session_id + " is held by another client")
+    );
 
-    let _ = prompt_task.await.unwrap();
+    let original_live = prompt_task.await.unwrap();
+    assert_eq!(terminal_error(&original_live), stored_terminal["payload"]);
     server.shutdown().await;
 }
 
@@ -1204,6 +1279,13 @@ fn terminal_stop_reason(lines: &[Value]) -> String {
         .to_string()
 }
 
+fn terminal_error(lines: &[Value]) -> Value {
+    lines
+        .iter()
+        .find_map(|line| line.get("error").cloned())
+        .expect("expected terminal error response")
+}
+
 fn terminal_id(lines: &[Value]) -> Value {
     lines
         .iter()
@@ -1278,6 +1360,18 @@ fn stored_mcp_servers(db_path: &Path, session_id: &str) -> Value {
         .query_row(
             "SELECT mcp_servers_json FROM sessions WHERE session_id = ?1",
             params![session_id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+fn stored_turn_response(db_path: &Path, request_id: &str) -> Value {
+    let conn = Connection::open(db_path).unwrap();
+    let raw = conn
+        .query_row(
+            "SELECT response_payload_json FROM turns WHERE request_id = ?1",
+            params![request_id],
             |row| row.get::<_, String>(0),
         )
         .unwrap();
