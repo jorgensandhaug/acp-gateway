@@ -38,6 +38,16 @@ Expected startup behavior:
 - `/livez` returns `200`
 - `/readyz` returns `200` once the database is writable and the configured agent command is valid
 
+## Session lifecycle
+
+- Session history stays durable in SQLite until the operator removes it.
+- The gateway keeps only a hot set of live child ACP processes in memory.
+- `session/load` reads durable history and metadata from disk; it does not need to keep a child process resident.
+- Idle live sessions are evicted after the configured idle TTL.
+- The next prompt or control request cold-loads the child process from the stored agent session id, cwd, mode, config, and MCP server state.
+
+This is the intended production model for a large historical corpus: large cold disk state, bounded hot in-memory/process state.
+
 ## Health semantics
 
 - `/livez`: process is up
@@ -49,6 +59,9 @@ Expected startup behavior:
 - Do not run multiple `acp-gateway` processes against the same database.
 - Do not bind to `0.0.0.0`, `::`, or a public IP without understanding that this branch has no app-layer auth.
 - Treat the SQLite file and lock file as a unit in operational tooling.
+- Size TTLs for reclaimability, not for history deletion. Idle/session lease TTLs control the hot set and abandoned writer recovery; they do not delete durable history.
+- Expect a resumed cold session to pay a child-process startup penalty on the next write/control operation. That is normal.
+- If a writer disappears without closing, another client can reclaim the lease after expiry. Reclaim fences the stale owner and fails any stale in-progress turn so the session does not stay blocked forever.
 
 ## Recovery
 
@@ -56,7 +69,7 @@ After an unclean restart:
 
 - incomplete turns are marked failed and become replayable as terminal errors
 - incomplete session reservations are cleaned up during store recovery
-- live child ACP processes are recreated lazily on the next `session/load` or `session/prompt`
+- live child ACP processes are recreated lazily on the next prompt or session control operation that actually needs the child
 
 ## Troubleshooting
 

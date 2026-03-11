@@ -67,3 +67,4 @@ CLI flags override the config file for one-off runs.
 ## Runbook
 
 See [docs/tailscale-runbook.md](/home/jorge/repos/acp-gateway/docs/tailscale-runbook.md).
+The current branch posture is summarized in [docs/no-auth-production-audit.md](/home/jorge/repos/acp-gateway/docs/no-auth-production-audit.md).

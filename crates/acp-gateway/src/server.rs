@@ -37,7 +37,7 @@ use uuid::Uuid;
 
 use crate::{
     agent::{AgentCommand, LiveTurnEvent, Supervisor},
-    db::{SessionRecord, Store, TurnCreateOutcome, TurnRecord},
+    db::{SessionLease, SessionRecord, Store, TurnCreateOutcome, TurnRecord},
     error::GatewayError,
 };
 
@@ -445,20 +445,17 @@ async fn dispatch_request(
             let params: SessionLoadParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
             let cwd = resolve_load_session_cwd(params.cwd.as_deref())?;
-            let session = state.store.load_session(
+            let lease = state.store.load_session(
                 &params.session_id,
                 &client_id,
                 cwd.as_deref(),
                 params.mcp_servers.as_ref(),
             )?;
-            state
-                .supervisor
-                .ensure_session_loaded(session.clone())
-                .await?;
+            handle_reclaimed_lease(&state, &lease).await?;
             let (tx, rx) = mpsc::channel(64);
             let store = Arc::clone(&state.store);
             let session_id = params.session_id.clone();
-            let load_result = session.load_result();
+            let load_result = lease.session.load_result();
             tokio::task::spawn_blocking(move || {
                 let send_result: Result<(), GatewayError> = (|| {
                     store.visit_session_history_lines(&session_id, |line| {
@@ -486,12 +483,15 @@ async fn dispatch_request(
             let params: SessionPromptParams = parse_params(request.params.clone())?;
             let client_id = require_client_id(meta.client_id)?;
             let openclaw_request_id = require_request_id(meta.request_id)?;
-            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
+            handle_reclaimed_lease(&state, &lease).await?;
+            let session = lease.session;
 
             let outcome = state.store.create_turn(
                 &openclaw_request_id,
                 &params.session_id,
                 &client_id,
+                session.lease_generation,
                 &params.prompt,
             )?;
 
@@ -567,7 +567,8 @@ async fn dispatch_request(
         "session/cancel" => {
             let params: SessionCancelParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            state.store.ensure_writer(&params.session_id, &client_id)?;
+            let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
+            handle_reclaimed_lease(&state, &lease).await?;
             if let Some(active_request_id) =
                 state.supervisor.cancel_session(&params.session_id).await?
             {
@@ -583,7 +584,9 @@ async fn dispatch_request(
         "session/set_mode" => {
             let params: SessionSetModeParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
+            handle_reclaimed_lease(&state, &lease).await?;
+            let session = lease.session;
             let notifications = state
                 .supervisor
                 .set_mode(session.clone(), &params.mode_id)
@@ -609,7 +612,9 @@ async fn dispatch_request(
         "session/set_config_option" => {
             let params: SessionSetConfigParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
+            handle_reclaimed_lease(&state, &lease).await?;
+            let session = lease.session;
             let notifications = state
                 .supervisor
                 .set_config_option(session.clone(), &params.config_id, params.value.clone())
@@ -638,7 +643,9 @@ async fn dispatch_request(
         "session/close" => {
             let params: SessionCloseParams = parse_params(request.params)?;
             let client_id = require_client_id(meta.client_id)?;
-            let session = state.store.ensure_writer(&params.session_id, &client_id)?;
+            let lease = state.store.ensure_writer(&params.session_id, &client_id)?;
+            handle_reclaimed_lease(&state, &lease).await?;
+            let session = lease.session;
             let _ = state.supervisor.cancel_session(&params.session_id).await;
             state.supervisor.close_session(session).await?;
             state.store.close_session(&params.session_id, &client_id)?;
@@ -654,6 +661,23 @@ async fn dispatch_request(
             request.method
         ))),
     }
+}
+
+async fn handle_reclaimed_lease(
+    state: &Arc<AppState>,
+    lease: &SessionLease,
+) -> Result<(), GatewayError> {
+    if !lease.reclaimed {
+        return Ok(());
+    }
+    state
+        .store
+        .fail_stale_turns(&lease.session.session_id, lease.previous_lease_generation)?;
+    state
+        .supervisor
+        .evict_session(&lease.session.session_id)
+        .await;
+    Ok(())
 }
 
 async fn replay_turn(

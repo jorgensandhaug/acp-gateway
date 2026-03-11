@@ -333,9 +333,16 @@ async fn idle_sessions_are_evicted_and_cold_loaded_on_resume() {
 
     tokio::time::sleep(Duration::from_millis(350)).await;
 
+    let load = post_messages(&server, &load_request(5, &session_id, "client-a")).await;
+    assert!(load.iter().any(|line| line.get("result").is_some()));
+
+    let logs_after_load = read_log_entries(&server.log_path);
+    assert_eq!(count_method(&logs_after_load, "process_started"), 1);
+    assert_eq!(count_method(&logs_after_load, "session/load"), 0);
+
     let resumed = post_messages(
         &server,
-        &prompt_request(5, &session_id, "client-a", "idle-2", "hello after idle"),
+        &prompt_request(6, &session_id, "client-a", "idle-2", "hello after idle"),
     )
     .await;
     let resumed_text = notifications(&resumed)
@@ -350,6 +357,68 @@ async fn idle_sessions_are_evicted_and_cold_loaded_on_resume() {
     assert_eq!(count_method(&logs, "session/new"), 1);
     assert_eq!(count_method(&logs, "session/load"), 1);
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reclaimed_lease_fences_stale_active_turn() {
+    let mut server = start_server("reclaimed-active-turn").await;
+    assert_initialize(&server, "client-a").await;
+
+    let session_id = create_session(&server, "client-a", "reclaimed-active-turn").await;
+    let prompt_server = server.base_url.clone();
+    let prompt_client = server.client.clone();
+    let prompt_body = prompt_request(
+        2,
+        &session_id,
+        "client-a",
+        "reclaim-a",
+        "long running [delay_ms=500]",
+    );
+
+    let prompt_task: JoinHandle<Vec<Value>> = tokio::spawn(async move {
+        let response = prompt_client
+            .post(format!("{prompt_server}/acp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&prompt_body).unwrap())
+            .send()
+            .await
+            .unwrap();
+        decode_response(response).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    expire_session_lease(&server.db_path, &session_id);
+
+    let reclaimed = post_messages(
+        &server,
+        &prompt_request(3, &session_id, "client-b", "reclaim-b", "after reclaim"),
+    )
+    .await;
+    assert_eq!(terminal_stop_reason(&reclaimed), "end_turn");
+
+    let original = post_messages(
+        &server,
+        &prompt_request(
+            4,
+            &session_id,
+            "client-a",
+            "reclaim-a",
+            "long running [delay_ms=500]",
+        ),
+    )
+    .await;
+    let original_error = original
+        .iter()
+        .find_map(|line| line.get("error"))
+        .expect("replayed stale turn should terminate with an error");
+    assert_eq!(original_error["code"], json!(-32009));
+    assert!(original_error["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("reclaimed")));
+
+    let _ = prompt_task.await.unwrap();
     server.shutdown().await;
 }
 
@@ -470,6 +539,42 @@ async fn restart_recovery_reloads_history_and_prompt_replay() {
     assert_eq!(count_method(&logs, "session/load"), 1);
 
     server2.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_load_without_mcp_servers_preserves_existing_servers() {
+    let mut server = start_server("load-preserves-mcp-servers").await;
+    assert_initialize(&server, "client-a").await;
+
+    let response = post_request(
+        &server,
+        &session_new_request_with_mcp_servers(
+            1,
+            "client-a",
+            "load-preserves-mcp-servers",
+            json!([{ "name": "server-a", "command": "demo" }]),
+        ),
+    )
+    .await
+    .unwrap();
+    let created = decode_response(response).await;
+    let session_id = created[0]["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = post_messages(
+        &server,
+        &load_request_without_mcp_servers(2, &session_id, "client-a"),
+    )
+    .await;
+
+    assert_eq!(
+        stored_mcp_servers(&server.db_path, &session_id),
+        json!([{ "name": "server-a", "command": "demo" }]),
+    );
+
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -916,6 +1021,18 @@ fn session_new_request(id: i64, client_id: &str, session_key: &str) -> Value {
     session_new_request_with_cwd(id, client_id, session_key, Some(&cwd))
 }
 
+fn session_new_request_with_mcp_servers(
+    id: i64,
+    client_id: &str,
+    session_key: &str,
+    mcp_servers: Value,
+) -> Value {
+    let cwd = expected_home_dir();
+    let mut request = session_new_request_with_cwd(id, client_id, session_key, Some(&cwd));
+    request["params"]["mcpServers"] = mcp_servers;
+    request
+}
+
 fn session_new_request_with_cwd(
     id: i64,
     client_id: &str,
@@ -944,6 +1061,15 @@ fn session_new_request_with_cwd(
 fn load_request(id: i64, session_id: &str, client_id: &str) -> Value {
     let cwd = expected_home_dir();
     load_request_with_cwd(id, session_id, client_id, Some(&cwd))
+}
+
+fn load_request_without_mcp_servers(id: i64, session_id: &str, client_id: &str) -> Value {
+    let mut request = load_request_with_cwd(id, session_id, client_id, Some(&expected_home_dir()));
+    request["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mcpServers");
+    request
 }
 
 fn load_request_with_cwd(id: i64, session_id: &str, client_id: &str, cwd: Option<&str>) -> Value {
@@ -1144,6 +1270,18 @@ fn expire_session_lease(db_path: &Path, session_id: &str) {
         params![session_id, now_ms() - 1],
     )
     .unwrap();
+}
+
+fn stored_mcp_servers(db_path: &Path, session_id: &str) -> Value {
+    let conn = Connection::open(db_path).unwrap();
+    let raw = conn
+        .query_row(
+            "SELECT mcp_servers_json FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
 }
 
 fn now_ms() -> i64 {

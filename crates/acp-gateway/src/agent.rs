@@ -157,14 +157,6 @@ impl Supervisor {
         Ok(agent_session_id)
     }
 
-    pub(crate) async fn ensure_session_loaded(
-        self: &Arc<Self>,
-        session: SessionRecord,
-    ) -> Result<(), GatewayError> {
-        let _ = self.ensure_live_session(session).await?;
-        Ok(())
-    }
-
     async fn ensure_live_session(
         self: &Arc<Self>,
         session: SessionRecord,
@@ -631,6 +623,7 @@ async fn run_turn_inner(
                         &session.session_id,
                         &rewritten_line,
                         true,
+                        session.lease_generation,
                     )?;
                     let _ = sender.send(LiveTurnEvent::Stream {
                         seq,
@@ -822,7 +815,8 @@ async fn load_agent_session(
         }),
     )
     .await?;
-    let _ = read_expected_response(&mut spawned.stdout, "session-load", "session-load").await?;
+    let _ =
+        read_expected_response_ignoring_notifications(&mut spawned.stdout, "session-load").await?;
     Ok(())
 }
 
@@ -905,6 +899,28 @@ async fn read_expected_response(
             message.get("result").cloned().unwrap_or(Value::Null),
             notifications,
         ));
+    }
+}
+
+async fn read_expected_response_ignoring_notifications(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: &str,
+) -> Result<Value> {
+    loop {
+        let Some(line) = lines.next_line().await? else {
+            return Err(anyhow!("agent exited before response {expected_id}"));
+        };
+        let message: Value = serde_json::from_str(&line)?;
+        if message.get("method").and_then(Value::as_str) == Some("session/update") {
+            continue;
+        }
+        if message.get("id").and_then(Value::as_str) != Some(expected_id) {
+            continue;
+        }
+        if let Some(error) = message.get("error") {
+            return Err(anyhow!("agent error on {expected_id}: {error}"));
+        }
+        return Ok(message.get("result").cloned().unwrap_or(Value::Null));
     }
 }
 
