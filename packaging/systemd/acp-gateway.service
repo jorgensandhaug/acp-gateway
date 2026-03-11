@@ -1,0 +1,21 @@
+[Unit]
+Description=ACP Gateway (trusted private-network deployment only)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=acp-gateway
+Group=acp-gateway
+ExecStart=/usr/local/bin/acp-gateway --config /etc/acp-gateway/config.toml
+Restart=on-failure
+RestartSec=5
+WorkingDirectory=/var/lib/acp-gateway
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/acp-gateway /etc/acp-gateway
+
+[Install]
+WantedBy=multi-user.target

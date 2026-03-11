@@ -1,0 +1,14 @@
+[server]
+listen = "100.100.100.100:8080"
+idle_session_ttl_secs = 300
+shutdown_timeout_secs = 10
+
+[storage]
+database = "/var/lib/acp-gateway/gateway.sqlite3"
+lease_ttl_secs = 900
+
+[agent]
+command = "/usr/local/bin/codex-acp"
+args = []
+startup_timeout_secs = 15
+control_timeout_secs = 15

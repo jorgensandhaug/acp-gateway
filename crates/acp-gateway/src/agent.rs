@@ -1,7 +1,11 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 use acp_shared::StoredTerminalResponse;
@@ -44,6 +48,7 @@ struct LiveSession {
     stdout: AsyncMutex<Lines<BufReader<ChildStdout>>>,
     child: AsyncMutex<Child>,
     active_turn: AsyncMutex<Option<Arc<LiveTurn>>>,
+    idle_generation: AtomicU64,
 }
 
 struct SpawnedAgent {
@@ -60,14 +65,26 @@ struct SupervisorState {
 pub(crate) struct Supervisor {
     store: Arc<Store>,
     command: AgentCommand,
+    idle_session_ttl: Duration,
+    startup_timeout: Duration,
+    control_timeout: Duration,
     state: Mutex<SupervisorState>,
 }
 
 impl Supervisor {
-    pub(crate) fn new(store: Arc<Store>, command: AgentCommand) -> Arc<Self> {
+    pub(crate) fn new(
+        store: Arc<Store>,
+        command: AgentCommand,
+        idle_session_ttl: Duration,
+        startup_timeout: Duration,
+        control_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
             command,
+            idle_session_ttl,
+            startup_timeout,
+            control_timeout,
             state: Mutex::new(SupervisorState {
                 by_request: HashMap::new(),
                 by_session: HashMap::new(),
@@ -86,14 +103,32 @@ impl Supervisor {
         }
 
         let mut spawned = spawn_agent(&self.command).await?;
-        initialize_agent(&mut spawned).await?;
-        let agent_session_id = create_agent_session(&mut spawned, cwd, mcp_servers).await?;
+        if let Err(error) = initialize_agent_with_timeout(&mut spawned, self.startup_timeout).await
+        {
+            terminate_spawned_agent(&mut spawned).await;
+            return Err(GatewayError::Internal(error));
+        }
+        let agent_session_id = match create_agent_session_with_timeout(
+            &mut spawned,
+            cwd,
+            mcp_servers,
+            self.startup_timeout,
+        )
+        .await
+        {
+            Ok(agent_session_id) => agent_session_id,
+            Err(error) => {
+                terminate_spawned_agent(&mut spawned).await;
+                return Err(GatewayError::Internal(error));
+            }
+        };
         let live_session = Arc::new(LiveSession {
             agent_session_id: agent_session_id.clone(),
             stdin: AsyncMutex::new(spawned.stdin),
             stdout: AsyncMutex::new(spawned.stdout),
             child: AsyncMutex::new(spawned.child),
             active_turn: AsyncMutex::new(None),
+            idle_generation: AtomicU64::new(0),
         });
 
         let existing_agent_session_id = {
@@ -117,6 +152,8 @@ impl Supervisor {
         state
             .by_session
             .insert(gateway_session_id.to_string(), Arc::clone(&live_session));
+        drop(state);
+        self.touch_live_session(gateway_session_id, &live_session);
         Ok(agent_session_id)
     }
 
@@ -133,6 +170,7 @@ impl Supervisor {
         session: SessionRecord,
     ) -> Result<Arc<LiveSession>, GatewayError> {
         if let Some(existing) = self.get_live_session(&session.session_id)? {
+            self.touch_live_session(&session.session_id, &existing);
             return Ok(existing);
         }
 
@@ -144,20 +182,30 @@ impl Supervisor {
         })?;
 
         let mut spawned = spawn_agent(&self.command).await?;
-        initialize_agent(&mut spawned).await?;
-        load_agent_session(
+        if let Err(error) = initialize_agent_with_timeout(&mut spawned, self.startup_timeout).await
+        {
+            terminate_spawned_agent(&mut spawned).await;
+            return Err(GatewayError::Internal(error));
+        }
+        if let Err(error) = load_agent_session_with_timeout(
             &mut spawned,
             &agent_session_id,
             &session.cwd,
             &session.mcp_servers,
+            self.startup_timeout,
         )
-        .await?;
+        .await
+        {
+            terminate_spawned_agent(&mut spawned).await;
+            return Err(GatewayError::Internal(error));
+        }
         let live_session = Arc::new(LiveSession {
             agent_session_id,
             stdin: AsyncMutex::new(spawned.stdin),
             stdout: AsyncMutex::new(spawned.stdout),
             child: AsyncMutex::new(spawned.child),
             active_turn: AsyncMutex::new(None),
+            idle_generation: AtomicU64::new(0),
         });
 
         let existing = {
@@ -178,6 +226,8 @@ impl Supervisor {
         state
             .by_session
             .insert(session.session_id.clone(), Arc::clone(&live_session));
+        drop(state);
+        self.touch_live_session(&session.session_id, &live_session);
         Ok(live_session)
     }
 
@@ -271,7 +321,7 @@ impl Supervisor {
         let live_session = self.ensure_live_session(session.clone()).await?;
         ensure_turn_idle(&live_session, &session.session_id).await?;
         let request_id = format!("set-mode:{mode_id}");
-        let (_result, notifications) = forward_request(
+        let (_result, notifications) = forward_request_with_timeout(
             &live_session,
             &session.session_id,
             &request_id,
@@ -284,9 +334,17 @@ impl Supervisor {
                     "modeId": mode_id,
                 }
             }),
+            self.control_timeout,
         )
         .await
-        .map_err(|error| GatewayError::Internal(error))?;
+        .map_err(|error| {
+            let supervisor = Arc::clone(self);
+            let session_id = session.session_id.clone();
+            tokio::spawn(async move {
+                supervisor.remove_session(&session_id).await;
+            });
+            GatewayError::Internal(error)
+        })?;
         Ok(notifications)
     }
 
@@ -299,7 +357,7 @@ impl Supervisor {
         let live_session = self.ensure_live_session(session.clone()).await?;
         ensure_turn_idle(&live_session, &session.session_id).await?;
         let request_id = format!("set-config:{config_id}");
-        let (_result, notifications) = forward_request(
+        let (_result, notifications) = forward_request_with_timeout(
             &live_session,
             &session.session_id,
             &request_id,
@@ -313,9 +371,17 @@ impl Supervisor {
                     "value": value,
                 }
             }),
+            self.control_timeout,
         )
         .await
-        .map_err(|error| GatewayError::Internal(error))?;
+        .map_err(|error| {
+            let supervisor = Arc::clone(self);
+            let session_id = session.session_id.clone();
+            tokio::spawn(async move {
+                supervisor.remove_session(&session_id).await;
+            });
+            GatewayError::Internal(error)
+        })?;
         Ok(notifications)
     }
 
@@ -324,7 +390,7 @@ impl Supervisor {
         session: SessionRecord,
     ) -> Result<(), GatewayError> {
         if let Some(live_session) = self.get_live_session(&session.session_id)? {
-            let _ = forward_request(
+            let _ = forward_request_with_timeout(
                 &live_session,
                 &session.session_id,
                 "session-close",
@@ -336,11 +402,16 @@ impl Supervisor {
                         "sessionId": live_session.agent_session_id,
                     }
                 }),
+                self.control_timeout,
             )
             .await;
             self.remove_session(&session.session_id).await;
         }
         Ok(())
+    }
+
+    pub(crate) async fn evict_session(&self, session_id: &str) {
+        self.remove_session(session_id).await;
     }
 
     pub(crate) async fn shutdown_all(&self) {
@@ -403,7 +474,7 @@ impl Supervisor {
     }
 
     async fn clear_turn(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         request_id: &str,
         live_session: &Arc<LiveSession>,
@@ -418,6 +489,8 @@ impl Supervisor {
         {
             *active_turn = None;
         }
+        drop(active_turn);
+        self.touch_live_session(session_id, live_session);
     }
 
     async fn remove_session(&self, session_id: &str) {
@@ -445,6 +518,56 @@ impl Supervisor {
             .lock()
             .map_err(|_| GatewayError::Internal(anyhow!("supervisor mutex poisoned")))
             .map(|state| state.by_session.get(session_id).cloned())
+    }
+
+    fn touch_live_session(self: &Arc<Self>, session_id: &str, live_session: &Arc<LiveSession>) {
+        if self.idle_session_ttl.is_zero() {
+            return;
+        }
+        let generation = live_session.idle_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let session_id = session_id.to_string();
+        let live_session = Arc::clone(live_session);
+        let supervisor = Arc::downgrade(self);
+        let ttl = self.idle_session_ttl;
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            if let Some(supervisor) = supervisor.upgrade() {
+                supervisor
+                    .evict_idle_session(session_id, live_session, generation)
+                    .await;
+            }
+        });
+    }
+
+    async fn evict_idle_session(
+        &self,
+        session_id: String,
+        live_session: Arc<LiveSession>,
+        generation: u64,
+    ) {
+        if live_session.idle_generation.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        if live_session.active_turn.lock().await.is_some() {
+            return;
+        }
+        let removed = match self.state.lock() {
+            Ok(mut state) => {
+                let should_remove = state.by_session.get(&session_id).is_some_and(|current| {
+                    Arc::ptr_eq(current, &live_session)
+                        && current.idle_generation.load(Ordering::Relaxed) == generation
+                });
+                if should_remove {
+                    state.by_session.remove(&session_id)
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        if let Some(session) = removed {
+            terminate_live_session(&session).await;
+        }
     }
 }
 
@@ -548,6 +671,29 @@ async fn forward_request(
     read_expected_response(&mut stdout, expected_id, gateway_session_id).await
 }
 
+async fn forward_request_with_timeout(
+    live_session: &Arc<LiveSession>,
+    gateway_session_id: &str,
+    expected_id: &str,
+    request: Value,
+    timeout: Duration,
+) -> Result<(Value, Vec<String>)> {
+    match tokio::time::timeout(
+        timeout,
+        forward_request(live_session, gateway_session_id, expected_id, request),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            terminate_live_session(live_session).await;
+            Err(anyhow!(
+                "agent request {expected_id} timed out after {timeout:?}"
+            ))
+        }
+    }
+}
+
 async fn spawn_agent(command: &AgentCommand) -> Result<SpawnedAgent> {
     let mut child = Command::new(&command.program);
     child
@@ -607,6 +753,16 @@ async fn initialize_agent(spawned: &mut SpawnedAgent) -> Result<()> {
     Ok(())
 }
 
+async fn initialize_agent_with_timeout(
+    spawned: &mut SpawnedAgent,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(timeout, initialize_agent(spawned)).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("agent initialize timed out after {timeout:?}")),
+    }
+}
+
 async fn create_agent_session(
     spawned: &mut SpawnedAgent,
     cwd: &str,
@@ -634,6 +790,18 @@ async fn create_agent_session(
         .ok_or_else(|| anyhow!("agent session/new did not return sessionId"))
 }
 
+async fn create_agent_session_with_timeout(
+    spawned: &mut SpawnedAgent,
+    cwd: &str,
+    mcp_servers: &Value,
+    timeout: Duration,
+) -> Result<String> {
+    match tokio::time::timeout(timeout, create_agent_session(spawned, cwd, mcp_servers)).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("agent session/new timed out after {timeout:?}")),
+    }
+}
+
 async fn load_agent_session(
     spawned: &mut SpawnedAgent,
     agent_session_id: &str,
@@ -656,6 +824,29 @@ async fn load_agent_session(
     .await?;
     let _ = read_expected_response(&mut spawned.stdout, "session-load", "session-load").await?;
     Ok(())
+}
+
+async fn load_agent_session_with_timeout(
+    spawned: &mut SpawnedAgent,
+    agent_session_id: &str,
+    cwd: &str,
+    mcp_servers: &Value,
+    timeout: Duration,
+) -> Result<()> {
+    match tokio::time::timeout(
+        timeout,
+        load_agent_session(spawned, agent_session_id, cwd, mcp_servers),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("agent session/load timed out after {timeout:?}")),
+    }
+}
+
+async fn terminate_spawned_agent(spawned: &mut SpawnedAgent) {
+    let _ = spawned.child.start_kill();
+    let _ = spawned.child.wait().await;
 }
 
 async fn terminate_live_session(live_session: &Arc<LiveSession>) {

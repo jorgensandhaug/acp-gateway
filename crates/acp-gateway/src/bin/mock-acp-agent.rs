@@ -32,6 +32,15 @@ struct MockSessionState {
     history: Vec<Value>,
 }
 
+struct PromptTask {
+    id: Value,
+    state_dir: PathBuf,
+    session_id: String,
+    final_text: String,
+    delay_ms: u64,
+    session: MockSessionState,
+}
+
 impl Default for MockSessionState {
     fn default() -> Self {
         Self {
@@ -385,12 +394,14 @@ async fn main() -> Result<()> {
                         stdout,
                         active_prompt,
                         cancel_rx,
-                        id,
-                        &state_dir,
-                        &session_id,
-                        &final_text,
-                        delay_ms,
-                        session,
+                        PromptTask {
+                            id,
+                            state_dir,
+                            session_id,
+                            final_text,
+                            delay_ms,
+                            session,
+                        },
                     )
                     .await;
                     if let Err(error) = result {
@@ -438,17 +449,21 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     stdout: Arc<Mutex<BufWriter<tokio::io::Stdout>>>,
     active_prompt: Arc<Mutex<Option<watch::Sender<bool>>>>,
     mut cancel_rx: watch::Receiver<bool>,
-    id: Value,
-    state_dir: &Path,
-    session_id: &str,
-    final_text: &str,
-    delay_ms: u64,
-    session: MockSessionState,
+    task: PromptTask,
 ) -> Result<()> {
+    let PromptTask {
+        id,
+        state_dir,
+        session_id,
+        final_text,
+        delay_ms,
+        session,
+    } = task;
     let verbosity = session
         .config_options
         .get("verbosity")
@@ -468,7 +483,7 @@ async fn run_prompt(
             }
         }
     });
-    append_history_entry(state_dir, session_id, first_chunk.clone())?;
+    append_history_entry(&state_dir, &session_id, first_chunk.clone())?;
     send_json(&stdout, &first_chunk).await?;
 
     let delay = tokio::time::sleep(Duration::from_millis(delay_ms));
@@ -505,7 +520,7 @@ async fn run_prompt(
             }
         }
     });
-    append_history_entry(state_dir, session_id, second_chunk.clone())?;
+    append_history_entry(&state_dir, &session_id, second_chunk.clone())?;
     send_json(&stdout, &second_chunk).await?;
 
     if *cancel_rx.borrow() {

@@ -1,11 +1,13 @@
 use std::{
+    fs::{File, OpenOptions},
     path::Path,
     sync::{Mutex, MutexGuard},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use acp_shared::StoredTerminalResponse;
 use anyhow::{anyhow, Context, Result};
+use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -23,6 +25,7 @@ pub(crate) struct SessionRecord {
     pub mcp_servers: Value,
     pub agent_session_id: Option<String>,
     pub lease_client_id: Option<String>,
+    pub lease_expires_at_ms: Option<i64>,
     pub mode_id: String,
     pub config_options: Value,
     pub closed_at_ms: Option<i64>,
@@ -43,35 +46,62 @@ pub(crate) enum TurnCreateOutcome {
 }
 
 pub(crate) struct Store {
+    _lock_file: File,
     connection: Mutex<Connection>,
+    lease_ttl_ms: i64,
 }
 
 impl Store {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path, lease_ttl: Duration) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
+        let lock_path = path.with_extension("lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open {}", lock_path.display()))?;
+        lock_file.try_lock_exclusive().with_context(|| {
+            format!(
+                "failed to acquire exclusive gateway lock {}; another acp-gateway process may already be using {}",
+                lock_path.display(),
+                path.display()
+            )
+        })?;
         let connection =
             Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
 
         let store = Self {
+            _lock_file: lock_file,
             connection: Mutex::new(connection),
+            lease_ttl_ms: duration_to_millis(lease_ttl)?,
         };
         store.init_schema()?;
         store.recover_incomplete_turns()?;
+        store.recover_incomplete_sessions()?;
         Ok(store)
     }
 
-    pub(crate) fn create_session(
+    pub(crate) fn readiness_check(&self) -> Result<()> {
+        let conn = self.lock_connection()?;
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+            .context("database is not writable")?;
+        Ok(())
+    }
+
+    pub(crate) fn reserve_session(
         &self,
         requested_session_id: Option<&str>,
         cwd: &str,
         mcp_servers: &Value,
-        agent_session_id: &str,
         client_id: &str,
         requested_mode: Option<&str>,
     ) -> Result<SessionRecord, GatewayError> {
@@ -98,18 +128,19 @@ impl Store {
                 mcp_servers_json,
                 agent_session_id,
                 lease_client_id,
+                lease_expires_at_ms,
                 mode_id,
                 config_options_json,
                 closed_at_ms,
                 created_at_ms,
                 updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
+             ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, NULL, ?8, ?8)",
             params![
                 session_id,
                 cwd,
                 serde_json::to_string(mcp_servers)?,
-                agent_session_id,
                 client_id,
+                now + self.lease_ttl_ms,
                 mode_id,
                 serde_json::to_string(&config_options)?,
                 now,
@@ -118,6 +149,44 @@ impl Store {
         tx.commit()?;
         get_session_inner(&conn, &session_id)?
             .ok_or_else(|| GatewayError::Internal(anyhow!("created session disappeared")))
+    }
+
+    pub(crate) fn bind_agent_session(
+        &self,
+        session_id: &str,
+        agent_session_id: &str,
+    ) -> Result<SessionRecord, GatewayError> {
+        let mut conn = self.lock_connection()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE sessions
+             SET agent_session_id = ?2,
+                 updated_at_ms = ?3
+             WHERE session_id = ?1
+               AND agent_session_id IS NULL",
+            params![session_id, agent_session_id, now_ms()],
+        )?;
+        tx.commit()?;
+        let session = get_session_inner(&conn, session_id)?
+            .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
+        if session.agent_session_id.as_deref() != Some(agent_session_id) {
+            return Err(GatewayError::Internal(anyhow!(
+                "session {} was not bound to the expected agent session",
+                session_id
+            )));
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn discard_pending_session(&self, session_id: &str) -> Result<(), GatewayError> {
+        let conn = self.lock_connection()?;
+        conn.execute(
+            "DELETE FROM sessions
+             WHERE session_id = ?1
+               AND agent_session_id IS NULL",
+            params![session_id],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn load_session(
@@ -129,7 +198,7 @@ impl Store {
     ) -> Result<SessionRecord, GatewayError> {
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        let record = enforce_lease_inner(&tx, session_id, client_id)?;
+        let record = enforce_lease_inner(&tx, session_id, client_id, self.lease_ttl_ms)?;
         if cwd.is_some() || mcp_servers.is_some() {
             tx.execute(
                 "UPDATE sessions
@@ -157,7 +226,7 @@ impl Store {
     ) -> Result<SessionRecord, GatewayError> {
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        let record = enforce_lease_inner(&tx, session_id, client_id)?;
+        let record = enforce_lease_inner(&tx, session_id, client_id, self.lease_ttl_ms)?;
         tx.commit()?;
         Ok(record)
     }
@@ -170,10 +239,13 @@ impl Store {
         let now = now_ms();
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        enforce_lease_inner(&tx, session_id, client_id)?;
+        enforce_lease_inner(&tx, session_id, client_id, self.lease_ttl_ms)?;
         tx.execute(
             "UPDATE sessions
-             SET closed_at_ms = ?2, lease_client_id = NULL, updated_at_ms = ?2
+             SET closed_at_ms = ?2,
+                 lease_client_id = NULL,
+                 lease_expires_at_ms = NULL,
+                 updated_at_ms = ?2
              WHERE session_id = ?1",
             params![session_id, now],
         )?;
@@ -191,7 +263,7 @@ impl Store {
         let now = now_ms();
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        enforce_lease_inner(&tx, session_id, client_id)?;
+        enforce_lease_inner(&tx, session_id, client_id, self.lease_ttl_ms)?;
         tx.execute(
             "UPDATE sessions SET mode_id = ?2, updated_at_ms = ?3 WHERE session_id = ?1",
             params![session_id, normalized, now],
@@ -212,7 +284,7 @@ impl Store {
         let now = now_ms();
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        let mut record = enforce_lease_inner(&tx, session_id, client_id)?;
+        let mut record = enforce_lease_inner(&tx, session_id, client_id, self.lease_ttl_ms)?;
         let config_object = record
             .config_options
             .as_object_mut()
@@ -306,15 +378,14 @@ impl Store {
         }
         let mut conn = self.lock_connection()?;
         let tx = conn.transaction()?;
-        let mut next_seq = next_sequence(&tx, "session_history_events", "session_id", session_id)?;
+        let next_seq = next_sequence(&tx, "session_history_events", "session_id", session_id)?;
         let now = now_ms();
-        for line in lines {
+        for (offset, line) in lines.iter().enumerate() {
             tx.execute(
                 "INSERT INTO session_history_events (session_id, seq, message_json, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![session_id, next_seq, line, now],
+                params![session_id, next_seq + offset as i64, line, now],
             )?;
-            next_seq += 1;
         }
         tx.commit()?;
         Ok(())
@@ -349,18 +420,21 @@ impl Store {
         Ok(seq)
     }
 
-    pub(crate) fn list_turn_stream_lines(
+    pub(crate) fn list_turn_stream_lines_page(
         &self,
         request_id: &str,
+        after_seq: i64,
+        limit: usize,
     ) -> Result<Vec<(i64, String)>, GatewayError> {
         let conn = self.lock_connection()?;
         let mut statement = conn.prepare(
             "SELECT seq, message_json
              FROM turn_stream_events
-             WHERE request_id = ?1
-             ORDER BY seq ASC",
+             WHERE request_id = ?1 AND seq > ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
         )?;
-        let rows = statement.query_map(params![request_id], |row| {
+        let rows = statement.query_map(params![request_id, after_seq, limit as i64], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut result = Vec::new();
@@ -370,10 +444,14 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn list_session_history_lines(
+    pub(crate) fn visit_session_history_lines<F>(
         &self,
         session_id: &str,
-    ) -> Result<Vec<String>, GatewayError> {
+        mut visit: F,
+    ) -> Result<(), GatewayError>
+    where
+        F: FnMut(String) -> Result<(), GatewayError>,
+    {
         let conn = self.lock_connection()?;
         let mut statement = conn.prepare(
             "SELECT message_json
@@ -382,11 +460,10 @@ impl Store {
              ORDER BY seq ASC",
         )?;
         let rows = statement.query_map(params![session_id], |row| row.get::<_, String>(0))?;
-        let mut result = Vec::new();
         for row in rows {
-            result.push(row?);
+            visit(row?)?;
         }
-        Ok(result)
+        Ok(())
     }
 
     pub(crate) fn finalize_turn(
@@ -432,6 +509,7 @@ impl Store {
               mcp_servers_json TEXT NOT NULL,
               agent_session_id TEXT,
               lease_client_id TEXT,
+              lease_expires_at_ms INTEGER,
               mode_id TEXT NOT NULL,
               config_options_json TEXT NOT NULL,
               closed_at_ms INTEGER,
@@ -473,6 +551,16 @@ impl Store {
             ",
         )?;
         ensure_column(&conn, "sessions", "agent_session_id", "TEXT")?;
+        ensure_column(&conn, "sessions", "lease_expires_at_ms", "INTEGER")?;
+        conn.execute(
+            "UPDATE sessions
+             SET lease_expires_at_ms = CASE
+                 WHEN lease_client_id IS NULL THEN NULL
+                 WHEN lease_expires_at_ms IS NULL THEN updated_at_ms + ?1
+                 ELSE lease_expires_at_ms
+             END",
+            params![self.lease_ttl_ms],
+        )?;
         Ok(())
     }
 
@@ -492,6 +580,12 @@ impl Store {
              WHERE status = 'in_progress'",
             params![serde_json::to_string(&terminal)?, now_ms()],
         )?;
+        Ok(())
+    }
+
+    fn recover_incomplete_sessions(&self) -> Result<()> {
+        let conn = self.lock_connection()?;
+        conn.execute("DELETE FROM sessions WHERE agent_session_id IS NULL", [])?;
         Ok(())
     }
 
@@ -638,22 +732,23 @@ fn now_ms() -> i64 {
 
 fn get_session_inner(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
     conn.query_row(
-        "SELECT session_id, cwd, mcp_servers_json, agent_session_id, lease_client_id, mode_id, config_options_json, closed_at_ms
+        "SELECT session_id, cwd, mcp_servers_json, agent_session_id, lease_client_id, lease_expires_at_ms, mode_id, config_options_json, closed_at_ms
          FROM sessions
          WHERE session_id = ?1",
         params![session_id],
         |row| {
             let mcp_servers_json: String = row.get(2)?;
-            let config_options_json: String = row.get(6)?;
+            let config_options_json: String = row.get(7)?;
             Ok(SessionRecord {
                 session_id: row.get(0)?,
                 cwd: row.get(1)?,
                 mcp_servers: serde_json::from_str(&mcp_servers_json).map_err(map_json_error)?,
                 agent_session_id: row.get(3)?,
                 lease_client_id: row.get(4)?,
-                mode_id: row.get(5)?,
+                lease_expires_at_ms: row.get(5)?,
+                mode_id: row.get(6)?,
                 config_options: serde_json::from_str(&config_options_json).map_err(map_json_error)?,
-                closed_at_ms: row.get(7)?,
+                closed_at_ms: row.get(8)?,
             })
         },
     )
@@ -680,25 +775,38 @@ fn enforce_lease_inner(
     tx: &Transaction<'_>,
     session_id: &str,
     client_id: &str,
+    lease_ttl_ms: i64,
 ) -> Result<SessionRecord, GatewayError> {
     let record = get_session_inner(tx, session_id)?
         .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))?;
     if record.closed_at_ms.is_some() {
         return Err(GatewayError::SessionClosed(session_id.to_string()));
     }
+    let now = now_ms();
     if let Some(owner) = &record.lease_client_id {
-        if owner != client_id {
+        let lease_expired = record
+            .lease_expires_at_ms
+            .is_none_or(|expires_at_ms| expires_at_ms <= now);
+        if owner != client_id && !lease_expired {
             return Err(GatewayError::LeaseConflict {
                 session_id: session_id.to_string(),
                 owner_client_id: owner.clone(),
                 attempted_client_id: client_id.to_string(),
             });
         }
-        return Ok(record);
     }
     tx.execute(
-        "UPDATE sessions SET lease_client_id = ?2, updated_at_ms = ?3 WHERE session_id = ?1",
-        params![session_id, client_id, now_ms()],
+        "UPDATE sessions
+         SET lease_client_id = ?2,
+             lease_expires_at_ms = ?3,
+             updated_at_ms = ?4
+         WHERE session_id = ?1",
+        params![
+            session_id,
+            client_id,
+            lease_deadline_ms(now, lease_ttl_ms)?,
+            now
+        ],
     )?;
     get_session_inner(tx, session_id)?
         .ok_or_else(|| GatewayError::SessionNotFound(session_id.to_string()))
@@ -764,4 +872,14 @@ fn terminal_status(terminal: &StoredTerminalResponse) -> &'static str {
 
 fn map_json_error(error: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn duration_to_millis(duration: Duration) -> Result<i64> {
+    i64::try_from(duration.as_millis()).context("lease ttl is too large")
+}
+
+fn lease_deadline_ms(now: i64, lease_ttl_ms: i64) -> Result<i64, GatewayError> {
+    now.checked_add(lease_ttl_ms).ok_or_else(|| {
+        GatewayError::Internal(anyhow!("lease deadline overflowed i64 millisecond range"))
+    })
 }

@@ -32,7 +32,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -42,22 +42,33 @@ use crate::{
 };
 
 const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
+pub const DEFAULT_IDLE_SESSION_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(900);
+const REPLAY_PAGE_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub database_path: PathBuf,
     pub agent_command: PathBuf,
     pub agent_args: Vec<String>,
+    pub idle_session_ttl: Duration,
+    pub lease_ttl: Duration,
+    pub agent_startup_timeout: Duration,
+    pub agent_control_timeout: Duration,
+    pub graceful_shutdown_timeout: Duration,
+    pub allow_unsafe_public_listen: bool,
 }
 
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
     supervisor: Arc<Supervisor>,
+    agent_command: PathBuf,
 }
 
 pub struct GatewayHandle {
     local_addr: SocketAddr,
+    shutdown_timeout: Duration,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<std::io::Result<()>>,
 }
@@ -87,9 +98,8 @@ struct SessionLoadParams {
     session_id: String,
     #[serde(default)]
     cwd: Option<String>,
-    #[serde(default = "default_empty_array")]
     #[serde(rename = "mcpServers")]
-    mcp_servers: Value,
+    mcp_servers: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -138,21 +148,33 @@ pub async fn spawn_gateway(
     listener: TcpListener,
     config: GatewayConfig,
 ) -> anyhow::Result<GatewayHandle> {
-    let store = Arc::new(Store::open(&config.database_path)?);
+    validate_agent_command(&config.agent_command)?;
+    let store = Arc::new(Store::open(&config.database_path, config.lease_ttl)?);
     let supervisor = Supervisor::new(
         Arc::clone(&store),
         AgentCommand {
-            program: config.agent_command,
+            program: config.agent_command.clone(),
             args: config.agent_args,
         },
+        config.idle_session_ttl,
+        config.agent_startup_timeout,
+        config.agent_control_timeout,
     );
-    let state = Arc::new(AppState { store, supervisor });
+    let state = Arc::new(AppState {
+        store,
+        supervisor,
+        agent_command: config.agent_command,
+    });
     let app = Router::new()
-        .route("/health", get(health))
+        .route("/livez", get(livez))
+        .route("/readyz", get(readyz))
+        .route("/health", get(readyz))
         .route("/acp", post(acp).get(acp_get))
         .with_state(Arc::clone(&state));
 
     let local_addr = listener.local_addr()?;
+    validate_bound_listen(local_addr, config.allow_unsafe_public_listen)?;
+    info!(listen = %local_addr, "gateway listener ready");
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let supervisor = Arc::clone(&state.supervisor);
     let join_handle = tokio::spawn(async move {
@@ -167,6 +189,7 @@ pub async fn spawn_gateway(
 
     Ok(GatewayHandle {
         local_addr,
+        shutdown_timeout: config.graceful_shutdown_timeout,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
@@ -181,7 +204,7 @@ impl GatewayHandle {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
         }
-        match tokio::time::timeout(Duration::from_secs(2), &mut self.join_handle).await {
+        match tokio::time::timeout(self.shutdown_timeout, &mut self.join_handle).await {
             Ok(result) => {
                 result??;
                 Ok(())
@@ -193,14 +216,64 @@ impl GatewayHandle {
         }
     }
 
-    pub async fn wait(self) -> anyhow::Result<()> {
-        self.join_handle.await??;
+    pub async fn wait(&mut self) -> anyhow::Result<()> {
+        (&mut self.join_handle).await??;
         Ok(())
     }
 }
 
-async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+async fn livez() -> impl IntoResponse {
+    Json(json!({
+        "status": "alive",
+        "authMode": "none",
+        "networkExposure": "trusted-tailnet-only",
+    }))
+}
+
+async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    let mut checks = serde_json::Map::new();
+    let mut ready = true;
+
+    match state.store.readiness_check() {
+        Ok(()) => {
+            checks.insert("database".to_string(), json!({"status": "ok"}));
+        }
+        Err(error) => {
+            ready = false;
+            checks.insert(
+                "database".to_string(),
+                json!({"status": "failed", "error": error.to_string()}),
+            );
+        }
+    }
+
+    match validate_agent_command(&state.agent_command) {
+        Ok(()) => {
+            checks.insert("agentCommand".to_string(), json!({"status": "ok"}));
+        }
+        Err(error) => {
+            ready = false;
+            checks.insert(
+                "agentCommand".to_string(),
+                json!({"status": "failed", "error": error.message()}),
+            );
+        }
+    }
+
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json_response(
+        status,
+        json!({
+            "status": if ready { "ready" } else { "degraded" },
+            "authMode": "none",
+            "networkExposure": "trusted-tailnet-only",
+            "checks": checks,
+        }),
+    )
 }
 
 async fn acp_get() -> Response {
@@ -316,18 +389,51 @@ async fn dispatch_request(
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let client_id = require_client_id(meta.client_id)?;
             let cwd = resolve_session_cwd(params.cwd.as_deref())?;
-            let agent_session_id = state
-                .supervisor
-                .create_session(&requested_session_id, &cwd, &params.mcp_servers)
-                .await?;
-            let session = state.store.create_session(
+            state.store.reserve_session(
                 Some(&requested_session_id),
                 &cwd,
                 &params.mcp_servers,
-                &agent_session_id,
                 &client_id,
                 params.mode.as_deref(),
             )?;
+            let agent_session_id = match state
+                .supervisor
+                .create_session(&requested_session_id, &cwd, &params.mcp_servers)
+                .await
+            {
+                Ok(agent_session_id) => agent_session_id,
+                Err(error) => {
+                    if let Err(cleanup_error) =
+                        state.store.discard_pending_session(&requested_session_id)
+                    {
+                        warn!(
+                            session_id = %requested_session_id,
+                            error = %cleanup_error.message(),
+                            "failed to clean up abandoned session reservation"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            let session = match state
+                .store
+                .bind_agent_session(&requested_session_id, &agent_session_id)
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    state.supervisor.evict_session(&requested_session_id).await;
+                    if let Err(cleanup_error) =
+                        state.store.discard_pending_session(&requested_session_id)
+                    {
+                        warn!(
+                            session_id = %requested_session_id,
+                            error = %cleanup_error.message(),
+                            "failed to clean up unbound session reservation"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
             let Some(id) = request_id else {
                 return Ok(RpcHttpResponse::Accepted);
             };
@@ -343,28 +449,35 @@ async fn dispatch_request(
                 &params.session_id,
                 &client_id,
                 cwd.as_deref(),
-                Some(&params.mcp_servers),
+                params.mcp_servers.as_ref(),
             )?;
             state
                 .supervisor
                 .ensure_session_loaded(session.clone())
                 .await?;
-            let history = state.store.list_session_history_lines(&params.session_id)?;
             let (tx, rx) = mpsc::channel(64);
-            tokio::spawn(async move {
-                for line in history {
-                    if tx.send(line).await.is_err() {
-                        return;
-                    }
-                }
-                if let Some(id) = request_id {
-                    let _ = tx
-                        .send(
-                            response_line(id, session.load_result()).unwrap_or_else(|error| {
-                                GatewayError::from(error).to_jsonrpc_line(None)
-                            }),
+            let store = Arc::clone(&state.store);
+            let session_id = params.session_id.clone();
+            let load_result = session.load_result();
+            tokio::task::spawn_blocking(move || {
+                let send_result: Result<(), GatewayError> = (|| {
+                    store.visit_session_history_lines(&session_id, |line| {
+                        tx.blocking_send(line).map_err(|_| {
+                            GatewayError::Internal(anyhow!("response stream was dropped"))
+                        })
+                    })?;
+                    if let Some(id) = request_id {
+                        tx.blocking_send(
+                            response_line(id, load_result).map_err(GatewayError::from)?,
                         )
-                        .await;
+                        .map_err(|_| {
+                            GatewayError::Internal(anyhow!("response stream was dropped"))
+                        })?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = send_result {
+                    let _ = tx.blocking_send(error.to_jsonrpc_line(None));
                 }
             });
             Ok(RpcHttpResponse::Sse(rx))
@@ -558,10 +671,7 @@ async fn replay_turn(
         })?;
         replay_live_turn(state, &turn.request_id, rpc_id, live_turn, tx).await
     } else {
-        let stream_lines = state.store.list_turn_stream_lines(&turn.request_id)?;
-        for (_, line) in stream_lines {
-            send_line(tx, line).await?;
-        }
+        replay_stored_turn_stream(&state.store, &turn.request_id, 0, tx).await?;
         if let (Some(id), Some(terminal)) = (rpc_id, turn.response.clone()) {
             send_line(tx, terminal.to_line(id).map_err(GatewayError::from)?).await?;
         }
@@ -577,12 +687,8 @@ async fn replay_live_turn(
     tx: &mpsc::Sender<String>,
 ) -> Result<(), GatewayError> {
     let mut receiver = live_turn.sender.subscribe();
-    let stored_lines = state.store.list_turn_stream_lines(request_id)?;
     let mut last_seq = 0_i64;
-    for (seq, line) in stored_lines {
-        last_seq = seq;
-        send_line(tx, line).await?;
-    }
+    last_seq = replay_stored_turn_stream(&state.store, request_id, last_seq, tx).await?;
 
     if let Some(turn) = state.store.get_turn(request_id)? {
         if turn.status != "in_progress" {
@@ -609,14 +715,8 @@ async fn replay_live_turn(
                 return Ok(());
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                let refreshed = state.store.list_turn_stream_lines(request_id)?;
-                for (seq, line) in refreshed {
-                    if seq <= last_seq {
-                        continue;
-                    }
-                    last_seq = seq;
-                    send_line(tx, line).await?;
-                }
+                last_seq =
+                    replay_stored_turn_stream(&state.store, request_id, last_seq, tx).await?;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                 let turn = state.store.get_turn(request_id)?.ok_or_else(|| {
@@ -634,6 +734,24 @@ async fn replay_live_turn(
                     request_id
                 )));
             }
+        }
+    }
+}
+
+async fn replay_stored_turn_stream(
+    store: &Arc<Store>,
+    request_id: &str,
+    mut after_seq: i64,
+    tx: &mpsc::Sender<String>,
+) -> Result<i64, GatewayError> {
+    loop {
+        let page = store.list_turn_stream_lines_page(request_id, after_seq, REPLAY_PAGE_SIZE)?;
+        if page.is_empty() {
+            return Ok(after_seq);
+        }
+        for (seq, line) in page {
+            after_seq = seq;
+            send_line(tx, line).await?;
         }
     }
 }
@@ -827,4 +945,56 @@ fn config_options_update(session: &SessionRecord) -> Result<String, GatewayError
 
 fn default_empty_array() -> Value {
     Value::Array(Vec::new())
+}
+
+fn validate_agent_command(path: &Path) -> Result<(), GatewayError> {
+    let metadata = fs::metadata(path).map_err(|error| {
+        GatewayError::Internal(anyhow!(
+            "failed to inspect agent command {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(GatewayError::InvalidParams(format!(
+            "agent command is not a file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(GatewayError::InvalidParams(format!(
+                "agent command is not executable: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_bound_listen(addr: SocketAddr, allow_unsafe: bool) -> anyhow::Result<()> {
+    if allow_unsafe || is_private_listen(addr) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing to serve {addr} without app-layer auth; bind to loopback, Tailnet, or another private interface"
+    );
+}
+
+fn is_private_listen(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || {
+                let value = u32::from(ip);
+                let start = u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0));
+                let end = u32::from(std::net::Ipv4Addr::new(100, 127, 255, 255));
+                (start..=end).contains(&value)
+            }
+        }
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unicast_link_local() || (ip.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
 }

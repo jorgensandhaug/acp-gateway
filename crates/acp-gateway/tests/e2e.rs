@@ -1,11 +1,14 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use acp_gateway::{spawn_gateway, GatewayConfig, GatewayHandle};
+use acp_gateway::{
+    spawn_gateway, GatewayConfig, GatewayHandle, DEFAULT_IDLE_SESSION_TTL, DEFAULT_LEASE_TTL,
+};
 use reqwest::{Client, Response, StatusCode};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -22,6 +25,21 @@ struct TestServer {
 #[tokio::test]
 async fn streamable_http_uses_json_sse_and_accepted_notifications() {
     let mut server = start_server("transport").await;
+
+    let livez = server
+        .client
+        .get(format!("{}/livez", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(livez.status(), 200);
+    let readyz = server
+        .client
+        .get(format!("{}/readyz", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(readyz.status(), 200);
 
     let initialize = post_request(&server, &initialize_request(0, "client-a"))
         .await
@@ -48,6 +66,55 @@ async fn streamable_http_uses_json_sse_and_accepted_notifications() {
 }
 
 #[tokio::test]
+async fn second_gateway_process_cannot_open_same_database() {
+    let shared_root = new_tempdir();
+    let db_path = shared_root.path().join("gateway.sqlite3");
+    let state_dir_a = shared_root.path().join("mock-state-a");
+    let state_dir_b = shared_root.path().join("mock-state-b");
+    let log_path_a = shared_root.path().join("mock-a.log");
+    let log_path_b = shared_root.path().join("mock-b.log");
+
+    let mut server = start_server_with_paths(
+        new_tempdir_in(shared_root.path()),
+        db_path.clone(),
+        state_dir_a,
+        log_path_a,
+    )
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let result = spawn_gateway(
+        listener,
+        GatewayConfig {
+            database_path: db_path,
+            agent_command: mock_agent_path(),
+            agent_args: vec![
+                "--state-dir".to_string(),
+                state_dir_b.to_string_lossy().into_owned(),
+                "--log-path".to_string(),
+                log_path_b.to_string_lossy().into_owned(),
+            ],
+            idle_session_ttl: Duration::from_secs(300),
+            lease_ttl: Duration::from_secs(900),
+            agent_startup_timeout: Duration::from_secs(15),
+            agent_control_timeout: Duration::from_secs(15),
+            graceful_shutdown_timeout: Duration::from_secs(10),
+            allow_unsafe_public_listen: false,
+        },
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert!(result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("exclusive gateway lock"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn single_writer_conflict() {
     let mut server = start_server("single-writer").await;
     assert_initialize(&server, "client-a").await;
@@ -65,6 +132,44 @@ async fn single_writer_conflict() {
     )
     .await;
 
+    let error = conflict.last().and_then(|line| line.get("error")).unwrap();
+    assert_eq!(error["code"], -32009);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn expired_writer_lease_is_reclaimed() {
+    let mut server = start_server("expired-lease").await;
+    assert_initialize(&server, "client-a").await;
+
+    let session_id = create_session(&server, "client-a", "expired-lease-session").await;
+    expire_session_lease(&server.db_path, &session_id);
+
+    let reclaimed = post_messages(
+        &server,
+        &prompt_request(
+            2,
+            &session_id,
+            "client-b",
+            "lease-b",
+            "hello from reclaimed lease",
+        ),
+    )
+    .await;
+    assert_eq!(terminal_stop_reason(&reclaimed), "end_turn");
+
+    let conflict = post_messages(
+        &server,
+        &prompt_request(
+            3,
+            &session_id,
+            "client-a",
+            "lease-a",
+            "hello from stale writer",
+        ),
+    )
+    .await;
     let error = conflict.last().and_then(|line| line.get("error")).unwrap();
     assert_eq!(error["code"], -32009);
 
@@ -194,6 +299,94 @@ async fn persistent_supervised_session_reuses_child_and_forwards_controls() {
     assert_eq!(count_method(&logs, "session/set_mode"), 1);
     assert_eq!(count_method(&logs, "session/set_config_option"), 1);
     assert_eq!(count_method(&logs, "session/prompt"), 2);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn idle_sessions_are_evicted_and_cold_loaded_on_resume() {
+    let mut server = start_server_with_ttls(
+        "idle-eviction",
+        Duration::from_millis(100),
+        DEFAULT_LEASE_TTL,
+    )
+    .await;
+    assert_initialize(&server, "client-a").await;
+
+    let session_id = create_session(&server, "client-a", "idle-eviction-session").await;
+    let _ = post_messages(
+        &server,
+        &set_mode_request(2, &session_id, "client-a", "steer"),
+    )
+    .await;
+    let _ = post_messages(
+        &server,
+        &set_config_request(3, &session_id, "client-a", "verbosity", "verbose"),
+    )
+    .await;
+    let first = post_messages(
+        &server,
+        &prompt_request(4, &session_id, "client-a", "idle-1", "hello before idle"),
+    )
+    .await;
+    assert_eq!(terminal_stop_reason(&first), "end_turn");
+
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let resumed = post_messages(
+        &server,
+        &prompt_request(5, &session_id, "client-a", "idle-2", "hello after idle"),
+    )
+    .await;
+    let resumed_text = notifications(&resumed)
+        .iter()
+        .find_map(|line| line["params"]["update"]["content"]["text"].as_str())
+        .unwrap()
+        .to_string();
+    assert!(resumed_text.contains("mock[steer|verbose]: hello after idle"));
+
+    let logs = read_log_entries(&server.log_path);
+    assert_eq!(count_method(&logs, "process_started"), 2);
+    assert_eq!(count_method(&logs, "session/new"), 1);
+    assert_eq!(count_method(&logs, "session/load"), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_session_new_only_spawns_one_child() {
+    let mut server = start_server("duplicate-session-new").await;
+    assert_initialize(&server, "client-a").await;
+
+    let request_a = session_new_request(1, "client-a", "duplicate-session-new");
+    let request_b = session_new_request(2, "client-a", "duplicate-session-new");
+    let (response_a, response_b) = tokio::join!(
+        post_request(&server, &request_a),
+        post_request(&server, &request_b)
+    );
+    let lines_a = decode_response(response_a.unwrap()).await;
+    let lines_b = decode_response(response_b.unwrap()).await;
+
+    let success_count = [&lines_a, &lines_b]
+        .into_iter()
+        .filter(|lines| lines.first().and_then(|line| line.get("result")).is_some())
+        .count();
+    let duplicate_error = [&lines_a, &lines_b]
+        .into_iter()
+        .filter_map(|lines| lines.first().and_then(|line| line.get("error")))
+        .find(|error| {
+            error["code"] == json!(-32602)
+                && error["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("already exists"))
+        });
+
+    assert_eq!(success_count, 1);
+    assert!(duplicate_error.is_some());
+
+    let logs = read_log_entries(&server.log_path);
+    assert_eq!(count_method(&logs, "process_started"), 1);
+    assert_eq!(count_method(&logs, "session/new"), 1);
 
     server.shutdown().await;
 }
@@ -528,11 +721,50 @@ async fn start_server(_name: &str) -> TestServer {
     start_server_with_paths(tempdir, db_path, state_dir, log_path).await
 }
 
+async fn start_server_with_ttls(
+    _name: &str,
+    idle_session_ttl: Duration,
+    lease_ttl: Duration,
+) -> TestServer {
+    let tempdir = new_tempdir();
+    let db_path = tempdir.path().join("gateway.sqlite3");
+    let state_dir = tempdir.path().join("mock-state");
+    let log_path = tempdir.path().join("mock.log");
+    start_server_with_paths_and_ttls(
+        tempdir,
+        db_path,
+        state_dir,
+        log_path,
+        idle_session_ttl,
+        lease_ttl,
+    )
+    .await
+}
+
 async fn start_server_with_paths(
     tempdir: TempDir,
     db_path: PathBuf,
     state_dir: PathBuf,
     log_path: PathBuf,
+) -> TestServer {
+    start_server_with_paths_and_ttls(
+        tempdir,
+        db_path,
+        state_dir,
+        log_path,
+        DEFAULT_IDLE_SESSION_TTL,
+        DEFAULT_LEASE_TTL,
+    )
+    .await
+}
+
+async fn start_server_with_paths_and_ttls(
+    tempdir: TempDir,
+    db_path: PathBuf,
+    state_dir: PathBuf,
+    log_path: PathBuf,
+    idle_session_ttl: Duration,
+    lease_ttl: Duration,
 ) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let handle = spawn_gateway(
@@ -546,6 +778,12 @@ async fn start_server_with_paths(
                 "--log-path".to_string(),
                 log_path.to_string_lossy().into_owned(),
             ],
+            idle_session_ttl,
+            lease_ttl,
+            agent_startup_timeout: Duration::from_secs(15),
+            agent_control_timeout: Duration::from_secs(15),
+            graceful_shutdown_timeout: Duration::from_secs(10),
+            allow_unsafe_public_listen: false,
         },
     )
     .await
@@ -895,6 +1133,24 @@ fn count_method(entries: &[Value], method: &str) -> usize {
                 && entry.get("method").and_then(Value::as_str) == Some(method)
         })
         .count()
+}
+
+fn expire_session_lease(db_path: &Path, session_id: &str) {
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute(
+        "UPDATE sessions
+         SET lease_expires_at_ms = ?2
+         WHERE session_id = ?1",
+        params![session_id, now_ms() - 1],
+    )
+    .unwrap();
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 fn expected_home_dir() -> String {
